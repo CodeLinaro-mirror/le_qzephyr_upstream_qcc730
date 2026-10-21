@@ -276,8 +276,9 @@ class qccsdkRunner(ZephyrBinaryRunner):
                     # Use selected FDT from OUTPUT_DIR
                     self.logger.info(f'Flashing firmware description table: {selected_fdt_name}')
                     os.system('%s -b 0x208000 -f %s'%(cmd_pre, str(selected_fdt_name)))
-                self.logger.info(f'Flashing SBL: {sbl_path}')
-                os.system('%s -b 0x20a400 -f %s'%(cmd_pre, str(sbl_path)))
+                for sbl_addr in ("0x20a400", "0x212400"):
+                    self.logger.info(f'Flashing SBL to {sbl_addr}: {sbl_path}')
+                    os.system('%s -b %s -f %s'%(cmd_pre, sbl_addr, str(sbl_path)))
                 self.logger.info(f'Flashing regdb: {regdb_path}')
                 os.system('%s -b 0x373000 -f %s'%(cmd_pre, str(regdb_path)))
             if self.bdf:
