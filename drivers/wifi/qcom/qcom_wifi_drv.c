@@ -1007,11 +1007,26 @@ static int qwifi_drv_scan(const struct device *dev, struct wifi_scan_params *par
         return -EINVAL;
     }
 
-    if (params->bands > 0) {
-	LOG_WRN("Currently not supports [-b, --bands] option, scanning\
-			different bands separately is not supported. It\
-			supports scanning all 2.4 G and 5G bands at once.");
-	return -EINVAL;
+    /* params->bands is a bitmap of BIT(enum wifi_frequency_bands). The firmware
+     * can scan 2.4 GHz only, 5 GHz only, or both at once (6 GHz not supported). */
+    if (params->bands) {
+        bool b2g = params->bands & BIT(WIFI_FREQ_BAND_2_4_GHZ);
+        bool b5g = params->bands & BIT(WIFI_FREQ_BAND_5_GHZ);
+
+        if (params->bands & ~(BIT(WIFI_FREQ_BAND_2_4_GHZ) | BIT(WIFI_FREQ_BAND_5_GHZ))) {
+            LOG_WRN("[-b, --bands]: only 2.4 GHz and 5 GHz bands are supported");
+            return -EINVAL;
+        }
+        if (b2g && !b5g) {
+            scan_param.scan_Type = QAPI_WLAN_SCAN_TYPE_2G_ONLY;
+        } else if (b5g && !b2g) {
+#ifndef SUPPORT_5GHZ
+            LOG_WRN("5G scan requested but this build has no 5G support");
+            return -ENOTSUP;
+#else
+            scan_param.scan_Type = QAPI_WLAN_SCAN_TYPE_5G_ONLY;
+#endif
+        }
     }
 
     if (params->dwell_time_active > 0) {
@@ -1075,7 +1090,7 @@ static int qwifi_drv_scan(const struct device *dev, struct wifi_scan_params *par
     }
 #endif
 
-    if (scan_param.ssid_Length || scan_param.num_Channels > 0) {
+    if (scan_param.ssid_Length || scan_param.num_Channels > 0 || scan_param.scan_Type) {
         ret = qapi_WLAN_Start_Scan(deviceId, &scan_param);
     } else {
         ret = qapi_WLAN_Start_Scan(deviceId, NULL);
