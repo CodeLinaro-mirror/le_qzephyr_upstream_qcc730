@@ -16,6 +16,7 @@ LOG_MODULE_REGISTER(qwifi_drv, CONFIG_WIFI_LOG_LEVEL);
 #include <zephyr/net/net_pkt.h>
 #include <zephyr/net/net_if.h>
 #include <zephyr/net/wifi_mgmt.h>
+#include <zephyr/net/wifi_utils.h>
 #include <zephyr/device.h>
 #include <soc.h>
 #include "qapi_lowpower.h"
@@ -816,6 +817,9 @@ static int qwifi_drv_disconnect(const struct device *dev)
     return 0;
 }
 
+static int qwifi_drv_set_connect_chans(const struct device *dev, struct qcom_wifi_set_connect_chans_params *params);
+static int qwifi_drv_get_connect_chans(const struct device *dev, struct qcom_wifi_set_connect_chans_params *params);
+
 static int qwifi_drv_connect(const struct device *dev, struct wifi_connect_req_params *params)
 {
     struct qwifi_drv_dev_data_t *dev_data = dev->data;
@@ -909,12 +913,44 @@ static int qwifi_drv_connect(const struct device *dev, struct wifi_connect_req_p
 	}
     }
 
+    if (params->channel != WIFI_CHANNEL_ANY && params->band != WIFI_FREQ_BAND_UNKNOWN &&
+        !wifi_utils_validate_chan(params->band, params->channel)) {
+        LOG_ERR("channel %u does not belong to the requested band %d", params->channel, params->band);
+        return -EINVAL;
+    }
+
     if (params->channel != WIFI_CHANNEL_ANY) {
         uint32_t channel[2] = {0, 0};
         channel[0] = params->channel;
         channel[1] = params->band == WIFI_FREQ_BAND_6_GHZ;
         qapi_WLAN_Set_Param(deviceId, __QAPI_WLAN_PARAM_GROUP_WIRELESS, __QAPI_WLAN_PARAM_GROUP_WIRELESS_CHANNEL,
                             (void *)&channel, sizeof(channel), false);
+    }
+
+    /* [-b, --band]: restrict the connect to that band, with or without [-c, --channel]
+     * (-c stays a start-channel hint inside the restricted list).
+     * The firmware drops channels not valid in the current regulatory domain.
+     * The filter persists (see qwifi set_connect_chans) until replaced. */
+    if (deviceId == QCOM_DEV_STA_ID && params->band != WIFI_FREQ_BAND_UNKNOWN) {
+        struct qcom_wifi_set_connect_chans_params band_chans = {0};
+        uint8_t ch;
+
+        if (params->band == WIFI_FREQ_BAND_2_4_GHZ) {
+            for (ch = 1; ch <= 14; ch++) {
+                band_chans.chans[band_chans.num_chans++] = ch;
+            }
+        } else if (params->band == WIFI_FREQ_BAND_5_GHZ) {
+            static const uint8_t chans_5g[] = {36,  40,  44,  48,  52,  56,  60,  64,  100, 104, 108, 112, 116, 120,
+                                               124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165, 169, 173, 177};
+            for (ch = 0; ch < ARRAY_SIZE(chans_5g); ch++) {
+                band_chans.chans[band_chans.num_chans++] = chans_5g[ch];
+            }
+        } else {
+            LOG_WRN("band %d not supported for connect, not restricting", params->band);
+        }
+        if (band_chans.num_chans && qwifi_drv_set_connect_chans(dev, &band_chans)) {
+            return -EINVAL;
+        }
     }
 
     if (e_wpa_ver && !is_eap) {
@@ -1716,6 +1752,62 @@ static int qwifi_drv_set_phy_mode(const struct device *dev, struct qcom_wifi_set
         LOG_ERR("Failed to set PHY mode (value=%u) for device %d: %d", phy_mode, deviceId, ret);
         return -EIO;
     }
+    return 0;
+}
+
+/**
+ * @brief Set the STA connect channel filter.
+ *
+ * Always targets the STA device, independent of the active device id.
+ *
+ * @param dev Pointer to the driver device instance.
+ * @param params Channel filter; num_chans == 0 clears it.
+ *
+ * @return 0 on success; negative error code on failure.
+ */
+static int qwifi_drv_set_connect_chans(const struct device *dev, struct qcom_wifi_set_connect_chans_params *params)
+{
+    qapi_WLAN_Connect_Chan_Filter_t filter = {0};
+
+    ARG_UNUSED(dev);
+    if (params->num_chans > ARRAY_SIZE(filter.channel)) {
+        return -EINVAL;
+    }
+    filter.num_Channels = params->num_chans;
+    memcpy(filter.channel, params->chans, params->num_chans);
+
+    qapi_Status_t ret = qapi_WLAN_Set_Param(QCOM_DEV_STA_ID, __QAPI_WLAN_PARAM_GROUP_WIRELESS,
+                                            __QAPI_WLAN_PARAM_GROUP_WIRELESS_CONNECT_CHAN_FILTER, &filter,
+                                            sizeof(filter), false);
+    if (ret != QAPI_OK) {
+        LOG_ERR("Failed to set connect channel filter (%u chans): %d", params->num_chans, ret);
+        return -EIO;
+    }
+    return 0;
+}
+
+/**
+ * @brief Get the STA connect channel filter.
+ *
+ * @param dev Pointer to the driver device instance.
+ * @param params Output; num_chans == 0 means no restriction.
+ *
+ * @return 0 on success; negative error code on failure.
+ */
+static int qwifi_drv_get_connect_chans(const struct device *dev, struct qcom_wifi_set_connect_chans_params *params)
+{
+    qapi_WLAN_Connect_Chan_Filter_t filter = {0};
+    uint32_t length = sizeof(filter);
+
+    ARG_UNUSED(dev);
+    qapi_Status_t ret = qapi_WLAN_Get_Param(QCOM_DEV_STA_ID, __QAPI_WLAN_PARAM_GROUP_WIRELESS,
+                                            __QAPI_WLAN_PARAM_GROUP_WIRELESS_CONNECT_CHAN_FILTER, &filter, &length);
+    if (ret != QAPI_OK || filter.num_Channels > ARRAY_SIZE(params->chans)) {
+        LOG_ERR("Failed to get connect channel filter: %d", ret);
+        return -EIO;
+    }
+    params->num_chans = filter.num_Channels;
+    memcpy(params->chans, filter.channel, filter.num_Channels);
     return 0;
 }
 
@@ -3437,6 +3529,8 @@ static int qwifi_drv_dev_init(const struct device *dev)
         .get_bmiss_threshold      = qwifi_drv_get_bmiss_threshold,
         .set_op_mode = qwifi_drv_set_op_mode,
         .set_device_id = qwifi_drv_set_active_deviceid,
+        .set_connect_chans = qwifi_drv_set_connect_chans,
+        .get_connect_chans = qwifi_drv_get_connect_chans,
         .set_bmps_enable = qwifi_ps_drv_set_bmps_enable,
         .set_ignore_bc_mc_in_bmps = qwifi_ps_drv_ignore_bc_mc_in_bmps,
         .set_power_optimization_enable_in_bmps = qwifi_ps_drv_set_power_optimization_enable_in_bmps,
