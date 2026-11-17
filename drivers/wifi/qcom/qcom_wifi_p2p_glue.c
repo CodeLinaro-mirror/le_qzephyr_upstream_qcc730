@@ -46,6 +46,19 @@
 
 LOG_MODULE_REGISTER(qcom_p2p_glue, QCOM_P2P_GLUE_LOG_LEVEL);
 
+/* Upper bound on a single Listen dwell, handed to hostap as
+ * p2p_config::max_listen. Also the value we substitute when a caller
+ * asks for a 0-length listen. Milliseconds, matching hostap. */
+#define QCOM_P2P_MAX_LISTEN_MS 5000U
+
+/* Off-channel dwell applied to an action-frame TX: how long the radio stays
+ * on the peer's channel after the frame goes out, so the reply is heard.
+ * DEFAULT covers callers that pass wait_time=0; MIN is a floor applied to
+ * every request, because some hostap call sites ask for less than a peer
+ * realistically needs to reply (see qcom_send_action). Milliseconds. */
+#define QCOM_P2P_ACTION_DWELL_DEFAULT_MS 500U
+#define QCOM_P2P_ACTION_DWELL_MIN_MS     500U
+
 /* Forward declarations for posters whose definitions live alongside the
  * other WMI -> hostap event entry points at the end of this file. */
 static int qcom_hostap_post_p2p_listen_started(unsigned int freq,
@@ -55,6 +68,9 @@ static int qcom_hostap_post_p2p_action_tx_done(unsigned int freq,
                                                const uint8_t *src,
                                                const uint8_t *bssid,
                                                int success);
+static const char *qcom_p2p_action_subtype_str(uint8_t category,
+                                               const uint8_t *body,
+                                               size_t body_len);
 
 /*
  * All P2P-glue mutable state hangs off one file-scope context. Hostap
@@ -96,6 +112,17 @@ struct qcom_p2p_ctx {
     u8                            auth_invite_peer[ETH_ALEN];
     struct qcom_p2p_wps_devinfo   wps;
     struct qcom_p2p_tx_cache      last_tx;
+    /* Set once GO Negotiation has succeeded and we hand the radio over to
+     * the group-join (connect + WPS enrollee). From that point P2P has no
+     * business transmitting action frames: each one takes the radio to the
+     * social channel and pins it there for the whole dwell, which would
+     * strand the auth/assoc exchange on the operating channel. hostap can
+     * still have queued retransmissions from the negotiation it just
+     * finished, so refuse them here rather than hope they do not come.
+     * Cleared by qcom_p2p_action_tx_unblock() -- see that function for why
+     * every caller of p2p_connect() has to go through it -- and on
+     * p2p enable/disable. */
+    bool                          action_tx_blocked;
 };
 
 static struct qcom_p2p_ctx s_ctx;
@@ -315,6 +342,21 @@ int qcom_p2p_build_assoc_req_ie(const uint8_t bssid[QCOM_P2P_MAC_LEN],
                             NULL /* no reassembled scan-result P2P IE */);
 }
 
+/* Hand the action-frame path back for a new GO Negotiation. Every site that
+ * starts one has to come through here: qcom_p2p_connect() is only the local
+ * `qwifi p2p connect` entry, while a peer-initiated PBC (the deferred
+ * authorize below) and both invitation fallbacks call p2p_connect() directly.
+ * Miss one and the latch stays set from the first successful group formation
+ * onwards, so every later peer-initiated connect dies in qcom_send_action
+ * with nothing on air. */
+static void qcom_p2p_action_tx_unblock(struct qcom_p2p_ctx *c)
+{
+    if (c->action_tx_blocked) {
+        LOG_INF("action TX re-armed for a new GO Negotiation");
+        c->action_tx_blocked = false;
+    }
+}
+
 static int qcom_send_action(void *ctx, unsigned int freq, const u8 *dst,
                             const u8 *src, const u8 *bssid, const u8 *buf,
                             size_t len, unsigned int wait_time, int *scheduled)
@@ -336,6 +378,19 @@ static int qcom_send_action(void *ctx, unsigned int freq, const u8 *dst,
         return -1;
     }
 
+    if (c->action_tx_blocked) {
+        /* Group formation is over and the radio belongs to the join. Report
+         * the TX as failed-and-done rather than silently dropping it, so
+         * hostap's state machine does not sit waiting for a tx_done that is
+         * never coming. */
+        LOG_WRN("send_action: dropped, radio handed to group join"
+                " (subtype=%s freq=%u)",
+                qcom_p2p_action_subtype_str(buf[0], &buf[1], len - 1), freq);
+        if (scheduled) *scheduled = 0;
+        (void)qcom_hostap_post_p2p_action_tx_done(freq, dst, src, bssid, 0);
+        return -1;
+    }
+
     memset(&rp, 0, sizeof(rp));
     memset(frame, 0, sizeof(frame));
 
@@ -350,7 +405,17 @@ static int qcom_send_action(void *ctx, unsigned int freq, const u8 *dst,
     memcpy(&frame[24], buf, len);
 
     rp.freq         = freq;
-    rp.wait_time_ms = wait_time ? wait_time : 500;
+    /* Floor the dwell. hostap hardcodes wait_time=100 for the GO Neg
+     * Response (p2p_go_neg.c), but a Huawei/Android peer routinely sends the
+     * Confirmation later than that, and once we switch back we stop hearing
+     * it -- failing the whole negotiation with a timeout (status=-1) despite
+     * a well-formed frame on the air. Note this floors *every* caller: for
+     * Provision Discovery or Invitation to a peer on a non-social listen
+     * channel it does park the radio off-channel for the full 500 ms. */
+    rp.wait_time_ms = wait_time ? wait_time : QCOM_P2P_ACTION_DWELL_DEFAULT_MS;
+    if (rp.wait_time_ms < QCOM_P2P_ACTION_DWELL_MIN_MS) {
+        rp.wait_time_ms = QCOM_P2P_ACTION_DWELL_MIN_MS;
+    }
     rp.num_tries    = 7;
     memcpy(rp.dst,   dst,   6);
     memcpy(rp.src,   src,   6);
@@ -366,6 +431,12 @@ static int qcom_send_action(void *ctx, unsigned int freq, const u8 *dst,
     memcpy(c->last_tx.bssid, bssid, QCOM_P2P_MAC_LEN);
     c->last_tx.valid = 1;
 
+    LOG_WRN("P2P-TX-ACTION dst=%02x:%02x:%02x:%02x:%02x:%02x subtype=%s"
+            " freq=%u wait=%u len=%zu",
+            dst[0], dst[1], dst[2], dst[3], dst[4], dst[5],
+            qcom_p2p_action_subtype_str(buf[0], &buf[1], len - 1),
+            freq, rp.wait_time_ms, len);
+
     qapi_Status_t st = qapi_WLAN_P2P_Send_Action(0, &rp);
     if (st != QAPI_OK) {
         /* TX submission failed — fw won't fire EVTID, so invalidate the
@@ -374,11 +445,24 @@ static int qcom_send_action(void *ctx, unsigned int freq, const u8 *dst,
         (void)qcom_hostap_post_p2p_action_tx_done(freq, dst, src, bssid, 0);
     }
 
-    if (scheduled) *scheduled = 0;
+    /* Report the TX as scheduled rather than already done: qapi_WLAN_P2P_
+     * Send_Action only queues the frame for the WMI worker, and the result
+     * arrives later via WMI_SEND_RAW_FRAME_EVTID. Saying "scheduled" lets
+     * p2p_send_action() stop an in-progress listen on a different channel
+     * (p2p_stop_listen_for_freq) before the frame goes out. Without it the
+     * SEARCH/LISTEN alternation can park the radio elsewhere during our
+     * off-channel dwell, so the peer's GO Neg Response lands while we are
+     * off channel, hostap's 500 ms response timer expires and it retransmits
+     * the Request — which pushes the peer into starting its own negotiation.
+     */
+    if (scheduled) *scheduled = (st == QAPI_OK) ? 1 : 0;
     return (st == QAPI_OK) ? 0 : -1;
 }
 
-static void qcom_send_action_done(void *ctx) { (void)ctx; }
+static void qcom_send_action_done(void *ctx)
+{
+    (void)ctx;
+}
 
 /* Listen state — driven by hostap p2p_state_machine which alternates
  * SEARCH (cfg->p2p_scan) and LISTEN_ONLY (cfg->start_listen). The
@@ -461,11 +545,11 @@ static void qcom_go_neg_completed(void *ctx, struct p2p_go_neg_results *res)
         return;
     }
 
-    LOG_WRN("P2P-GO-NEG-COMPLETED status=%d role=%s freq=%d ssid_len=%zu peer="
+    LOG_WRN("P2P-GO-NEG-COMPLETED status=%d role=%s freq=%d peer_timeout_ms=%u ssid_len=%zu peer="
             "%02x:%02x:%02x:%02x:%02x:%02x",
             res->status,
             res->role_go ? "GO" : "CLIENT",
-            res->freq, res->ssid_len,
+            res->freq, res->peer_config_timeout * 10, res->ssid_len,
             res->peer_interface_addr[0], res->peer_interface_addr[1],
             res->peer_interface_addr[2], res->peer_interface_addr[3],
             res->peer_interface_addr[4], res->peer_interface_addr[5]);
@@ -486,41 +570,30 @@ static void qcom_go_neg_completed(void *ctx, struct p2p_go_neg_results *res)
      * Reuses qcom_p2p_freq_to_chan which covers 2.4 GHz and 5 GHz. */
     channel = (uint16_t)qcom_p2p_freq_to_chan(res->freq);
 
-    /* Halt discovery AND listen on BOTH host and fw before entering WPS
-     * provisioning. Otherwise the fw keeps broadcasting the wildcard
-     * "DIRECT-" P2P Probe Request (with the P2P + PBC WSC IEs installed by
-     * p2p_fw_find) on social channels during our EAP-WSC session, and the
-     * GO's hostapd interprets that as a *second* PBC enrollee and replies
-     * M2D config_error=12 (Multiple PBC Detected).  qapi_WLAN_P2P_Stop_Find
-     * triggers p2p_fw_stop_find in fw, which cancels the in-flight scan
-     * and clears the PROBE_REQ appie so no more DIRECT- probes go out.
+    /* Halt discovery AND listen on both host and fw before entering WPS.
+     * Any PBC-tagged frame still on air during our EAP-WSC session looks to
+     * the GO's hostapd like a *second* enrollee, and it answers M2D
+     * config_error=12 (Multiple PBC Detected). Three separate sources:
      *
-     * qapi_WLAN_P2P_Stop_Find is fire-and-forget (WMI_P2P_STOP_FIND_CMDID
-     * is queued via wmi_cmd_send and processed asynchronously by the WMI
-     * worker task). If fw is mid-dwell when GO Neg Confirm lands, the
-     * dwell's probe request has already gone out on air before
-     * p2p_fw_stop_find() runs — dc_cancel_scan only stops *future* dwells.
-     * Sleep one dwell period here (eloop thread context, blocking is fine)
-     * so that stray probe is drained before we open-associate and start
-     * EAP-WSC; otherwise the GO can still see it inside its PBC overlap
-     * detection window and reject M2 with config_error=12.
-     *
-     * Separately: hostap's p2p_listen_in_find() puts us into a short
-     * P2P_CONNECT_LISTEN window after every GO Neg Request retry while
-     * waiting for a response — its Probe Response IE advertises our
-     * go_neg_peer's wps_method (PBC) via p2p_build_probe_resp_ies(). If a
-     * GO Neg Confirm lands mid-dwell, that dwell is NOT torn down by
-     * hostap: p2p_clear_timeout() (called right before go_neg_completed)
-     * only cancels the eloop timeout, and the public p2p_stop_listen() API
-     * is a no-op outside P2P_LISTEN_ONLY state, so it never fires here.
-     * The dwell then runs to completion in parallel with our WPS M1..M8
-     * exchange, keeping a PBC-tagged Probe Response live on air right
-     * through the GO's overlap-detection window. Cancel it directly via
-     * the fw API (bypassing hostap's state-gated p2p_stop_listen). */
+     *  - fw keeps broadcasting the wildcard "DIRECT-" Probe Request with the
+     *    PBC WSC IE installed by p2p_fw_find. Stop_Find clears the appie.
+     *  - Stop_Find is fire-and-forget, and dc_cancel_scan only stops *future*
+     *    dwells, so a probe from the in-flight dwell is already out. The
+     *    k_msleep drains it (eloop thread, blocking is fine).
+     *  - hostap's p2p_listen_in_find() dwell after each GO Neg Request retry
+     *    is never torn down on this path: p2p_clear_timeout() only cancels
+     *    the eloop timeout, and p2p_stop_listen() is a no-op outside
+     *    P2P_LISTEN_ONLY. Hence the direct fw Cancel_Listen. */
     p2p_stop_find(c->handle);
     (void)qapi_WLAN_P2P_Stop_Find(0);
     (void)qapi_WLAN_P2P_Cancel_Listen(0);
     k_msleep(50);
+
+    /* Radio ownership passes to the group-join from here on. Cancelling the
+     * in-flight dwell (firmware does that when the connect command arrives)
+     * is not enough on its own: nothing stopped a *new* action frame from
+     * arming a fresh dwell, and arming one switches channel immediately. */
+    c->action_tx_blocked = true;
 
 #ifdef CONFIG_WIFI_QCOM_WPS
     if (res->wps_method != WPS_PBC) {
@@ -581,11 +654,19 @@ static void qcom_go_neg_authorize_deferred(void *eloop_ctx, void *user_ctx)
     struct qcom_deferred_auth *d = eloop_ctx;
 
     (void)user_ctx;
-    (void)qapi_WLAN_P2P_Stop_Find(0);
-    int rc = p2p_connect(s_ctx.handle, d->peer_addr, WPS_PBC, 0,
-                         s_ctx.app_cfg.dev_addr, 0, 0, NULL, 0, 0, 0, 0);
+    qcom_p2p_action_tx_unblock(&s_ctx);
+    /* p2p_authorize(), not p2p_connect(): p2p_connect() would start a
+     * second, parallel GO Negotiation and leave the peer's own exchange
+     * unfinished, so the peer never starts the group. Authorize only
+     * stages wps_method/go_intent and lets the peer's retry finish it.
+     *
+     * No qapi_WLAN_P2P_Stop_Find() here either (unlike qcom_p2p_connect(),
+     * where GO Neg starts immediately): we still have to be listening for
+     * that retry. */
+    int rc = p2p_authorize(s_ctx.handle, d->peer_addr, WPS_PBC, 0,
+                           s_ctx.app_cfg.dev_addr, 0, 0, NULL, 0, 0, 0);
     LOG_WRN("P2P-GO-NEG-REQUEST %02x:%02x:%02x:%02x:%02x:%02x"
-            " -- deferred auto-connect PBC (rc=%d)",
+            " -- deferred auto-authorize PBC (rc=%d)",
             d->peer_addr[0], d->peer_addr[1], d->peer_addr[2],
             d->peer_addr[3], d->peer_addr[4], d->peer_addr[5], rc);
     k_free(d);
@@ -851,6 +932,7 @@ static void qcom_invitation_received(void *ctx, const u8 *sa, const u8 *bssid,
         LOG_WRN("P2P-INVITE: no cred, initiating GO Neg to "
                 "%02x:%02x:%02x:%02x:%02x:%02x",
                 sa[0], sa[1], sa[2], sa[3], sa[4], sa[5]);
+        qcom_p2p_action_tx_unblock(c);
         (void)p2p_connect(c->handle, sa, WPS_PBC, 0,
                           c->app_cfg.dev_addr, 0, 0, NULL, 0, 0, 0, 0);
         return;
@@ -864,6 +946,7 @@ static void qcom_invitation_received(void *ctx, const u8 *sa, const u8 *bssid,
         (void)qapi_WLAN_P2P_Stop_Find(0);
         (void)qapi_WLAN_P2P_Cancel_Listen(0);
         k_msleep(50);
+        qcom_p2p_action_tx_unblock(c);
         (void)p2p_connect(c->handle, sa, WPS_PBC, 0,
                           c->app_cfg.dev_addr, 0, 0, NULL, 0, 0, 0, 0);
         return;
@@ -1021,7 +1104,7 @@ static void qcom_p2p_setup_channels(struct p2p_channels *out)
      * we don't yet implement, so they're omitted for now.
      */
     memset(out, 0, sizeof(*out));
-    out->reg_classes = 2;
+    out->reg_classes = 1;
 
     /* 2.4 GHz: op class 81, channels 1..11 */
     out->reg_class[0].reg_class = 81;
@@ -1030,13 +1113,18 @@ static void qcom_p2p_setup_channels(struct p2p_channels *out)
         out->reg_class[0].channel[i] = (u8)(i + 1);
     }
 
-    /* 5 GHz UNII-1: op class 115, channels 36/40/44/48 (no DFS) */
+#ifndef CONFIG_WIFI_QCOM_P2P_2G_ONLY
+    /* 5 GHz UNII-1: op class 115, channels 36/40/44/48 (no DFS).
+     * Advertised unless CONFIG_WIFI_QCOM_P2P_2G_ONLY pins the group to
+     * 2.4 GHz -- see that symbol's help for why it exists. */
+    out->reg_classes = 2;
     out->reg_class[1].reg_class = 115;
     out->reg_class[1].channels  = 4;
     out->reg_class[1].channel[0] = 36;
     out->reg_class[1].channel[1] = 40;
     out->reg_class[1].channel[2] = 44;
     out->reg_class[1].channel[3] = 48;
+#endif
 }
 
 /* ------------------------------ public ------------------------------ */
@@ -1061,6 +1149,7 @@ int qcom_p2p_enable(const struct qcom_p2p_params *params)
 
     memcpy(&s_ctx.app_cfg, params, sizeof(s_ctx.app_cfg));
     s_ctx.app_cfg.pbc_auto_auth = true;
+    s_ctx.action_tx_blocked = false;
 
     qapi_WLAN_Set_Param(QCOM_DEV_STA_ID,
                         __QAPI_WLAN_PARAM_GROUP_WIRELESS,
@@ -1149,7 +1238,7 @@ int qcom_p2p_enable(const struct qcom_p2p_params *params)
     p2p->op_channel      = params->op_channel;
     p2p->cfg_op_channel  = 1;
     p2p->max_peers       = 100;
-    p2p->max_listen      = 5000;
+    p2p->max_listen      = QCOM_P2P_MAX_LISTEN_MS;
     p2p->passphrase_len  = 8;
     p2p->p2p_6ghz_disable = params->p2p_6ghz_disable;
 
@@ -1210,6 +1299,11 @@ int qcom_p2p_enable(const struct qcom_p2p_params *params)
     return 0;
 }
 
+bool qcom_p2p_is_enabled(void)
+{
+    return s_ctx.handle != NULL;
+}
+
 int qcom_p2p_disable(void)
 {
     wlan_drv_roaming_enable();
@@ -1233,6 +1327,7 @@ int qcom_p2p_disable(void)
     memset(&s_ctx.wps,     0, sizeof(s_ctx.wps));
     memset(s_ctx.auth_invite_peer, 0, ETH_ALEN);
     memset(&s_ctx.last_tx, 0, sizeof(s_ctx.last_tx));
+    s_ctx.action_tx_blocked = false;
 
     /* Tell firmware to stop any P2P-driven scan engine work. The fw side
      * keys off g_p2p_cfg_valid (set by qcom_p2p_enable -> p2p_fw_set_config);
@@ -1375,6 +1470,7 @@ int qcom_p2p_connect(const uint8_t peer_mac[QCOM_P2P_MAC_LEN],
     if (peer_mac == NULL) {
         return -1;
     }
+    qcom_p2p_action_tx_unblock(&s_ctx);
     if (go_intent < 0 || go_intent > 15) {
         LOG_ERR("p2p_connect: go_intent %d out of range", go_intent);
         return -1;
@@ -1473,18 +1569,28 @@ int qcom_p2p_find_stop(void)
 
 int qcom_p2p_listen_start(unsigned int timeout_sec)
 {
+    unsigned int timeout_ms;
     int rc;
 
     if (s_ctx.handle == NULL) {
         return -1;
     }
-    /* hostap expects timeout in seconds; 0 lets it pick the default
-     * (5 s, capped by p2p->cfg->max_listen). */
+    /* hostap's p2p_listen() takes milliseconds — it splits the value
+     * into pending_listen_{sec,usec} via /1000 and %1000 — and has no
+     * default for 0: it would forward duration=0 to our
+     * cfg->start_listen, which rejects it, making p2p_listen return -1.
+     * So map 0 to max_listen, the same 5 s hostap caps a dwell at. */
+    timeout_ms = timeout_sec ? timeout_sec * 1000U : QCOM_P2P_MAX_LISTEN_MS;
+
     qcom_hostap_lock();
-    rc = p2p_listen(s_ctx.handle, timeout_sec);
+    rc = p2p_listen(s_ctx.handle, timeout_ms);
     qcom_hostap_unlock();
     if (rc < 0) {
-        LOG_ERR("p2p_listen rejected (rc=%d) — already listening?", rc);
+        /* hostap rejects for several reasons (pending listen already
+         * queued, bad reg_class/channel, probe-resp IE build failure).
+         * Its p2p_dbg() lines say which, but they are compiled out when
+         * CONFIG_WIFI_NM_WPA_SUPPLICANT_P2P_NO_DEBUG=y. */
+        LOG_ERR("p2p_listen(%u ms) rejected (rc=%d)", timeout_ms, rc);
         return -1;
     }
     return 0;
@@ -1896,6 +2002,43 @@ struct he_msg_p2p_rx_action {
     uint8_t     *frame; /* heap, freed by handler */
 };
 
+/* Decode the P2P Public Action subtype for logging. Body layout mirrors what
+ * p2p_rx_action_public() parses: action code(1) + vendor type(4, big endian)
+ * + subtype(1) + dialog token(1). */
+/* Is this a P2P Public Action frame, i.e. one hostap's p2p_rx_action_public()
+ * will actually hand to p2p_rx_p2p_action()? body excludes the category
+ * octet: body[0] = action field, body[1..4] = OUI + OUI type, body[5] =
+ * P2P subtype. */
+static bool qcom_p2p_is_p2p_action(uint8_t category, const uint8_t *body,
+                                   size_t body_len)
+{
+    return category == WLAN_ACTION_PUBLIC && body_len >= 6 &&
+           body[0] == WLAN_PA_VENDOR_SPECIFIC &&
+           WPA_GET_BE32(&body[1]) == P2P_IE_VENDOR_TYPE;
+}
+
+static const char *qcom_p2p_action_subtype_str(uint8_t category,
+                                               const uint8_t *body,
+                                               size_t body_len)
+{
+    if (!qcom_p2p_is_p2p_action(category, body, body_len)) {
+        return "non-p2p";
+    }
+
+    switch (body[5]) {
+    case P2P_GO_NEG_REQ:      return "GO-NEG-REQ";
+    case P2P_GO_NEG_RESP:     return "GO-NEG-RESP";
+    case P2P_GO_NEG_CONF:     return "GO-NEG-CONF";
+    case P2P_INVITATION_REQ:  return "INVITE-REQ";
+    case P2P_INVITATION_RESP: return "INVITE-RESP";
+    case P2P_DEV_DISC_REQ:    return "DEV-DISC-REQ";
+    case P2P_DEV_DISC_RESP:   return "DEV-DISC-RESP";
+    case P2P_PROV_DISC_REQ:   return "PD-REQ";
+    case P2P_PROV_DISC_RESP:  return "PD-RESP";
+    default:                  return "unknown";
+    }
+}
+
 static void handle_p2p_rx_action(struct qcom_he_msg *m)
 {
     struct he_msg_p2p_rx_action *e =
@@ -1908,6 +2051,27 @@ static void handle_p2p_rx_action(struct qcom_he_msg *m)
         uint8_t        cat    = e->frame[24];
         const uint8_t *data   = &e->frame[25];
         size_t         data_len = e->frame_len - 25;
+
+        /* P2P frames are logged at WRN so the GO Negotiation exchange stays
+         * visible in the default build -- hostap's own p2p_dbg output is
+         * compiled out by CONFIG_P2P_NO_DEBUG. Anything else that survived
+         * the filter in qcom_p2p_rx_action (GAS, other categories) is not
+         * ours to narrate, so it goes to DBG instead of flooding the console.
+         * A P2P Public Action carries the subtype in the 7th body octet:
+         * OUI(3) + OUI type(1) + subtype(1) + dialog token(1). */
+        if (qcom_p2p_is_p2p_action(cat, data, data_len)) {
+            LOG_WRN("P2P-RX-ACTION sa=%02x:%02x:%02x:%02x:%02x:%02x cat=%u"
+                    " subtype=%s freq=%u len=%zu",
+                    sa[0], sa[1], sa[2], sa[3], sa[4], sa[5], cat,
+                    qcom_p2p_action_subtype_str(cat, data, data_len),
+                    e->freq, data_len);
+        } else {
+            LOG_DBG("RX-ACTION (not P2P) sa=%02x:%02x:%02x:%02x:%02x:%02x"
+                    " cat=%u action=%u freq=%u len=%zu",
+                    sa[0], sa[1], sa[2], sa[3], sa[4], sa[5], cat,
+                    data_len > 0 ? data[0] : 0xff, e->freq, data_len);
+        }
+
         p2p_rx_action(s_ctx.handle, da, sa, bssid, cat, data, data_len,
                       (int)e->freq);
     }
@@ -1927,6 +2091,23 @@ int qcom_p2p_rx_action(const uint8_t *frame, size_t frame_len,
     if (s_ctx.handle == NULL || frame == NULL || frame_len < 24 + 1) {
         return -1;
     }
+
+    /* Drop someone else's vendor-specific Public Action frames here rather
+     * than two k_mallocs and an eloop round-trip later. p2p_fw_idle_rx_filter
+     * _restore() keeps the hardware Action gate open for the whole
+     * P2P-enabled-and-unassociated window (it has to -- see p2p_fw.c), so
+     * every Action frame on the social channel now reaches us instead of
+     * being dropped by RXP. On a busy channel that is a lot of traffic.
+     *
+     * Only the case hostap itself discards (p2p_rx_action_public() bails when
+     * the OUI type is not P2P's): GAS and every other action field still go
+     * through, so service discovery is unaffected. */
+    if (frame[24] == WLAN_ACTION_PUBLIC && frame_len >= 25 + 5 &&
+        frame[25] == WLAN_PA_VENDOR_SPECIFIC &&
+        WPA_GET_BE32(&frame[26]) != P2P_IE_VENDOR_TYPE) {
+        return 0;
+    }
+
     e = k_malloc(sizeof(*e));
     if (e == NULL) {
         return -ENOMEM;
@@ -1973,7 +2154,7 @@ static void handle_p2p_action_tx_done(struct qcom_he_msg *m)
         enum p2p_send_action_result res =
             e->success ? P2P_SEND_ACTION_SUCCESS : P2P_SEND_ACTION_NO_ACK;
         LOG_INF("P2P-ACTION-TX-DONE dst=%02x:%02x:%02x:%02x:%02x:%02x"
-                " freq=%u success=%d",
+                " tx_freq=%u success=%d",
                 e->dst[0], e->dst[1], e->dst[2], e->dst[3],
                 e->dst[4], e->dst[5], e->freq, e->success);
         p2p_send_action_cb(s_ctx.handle, e->freq, e->dst, e->src,

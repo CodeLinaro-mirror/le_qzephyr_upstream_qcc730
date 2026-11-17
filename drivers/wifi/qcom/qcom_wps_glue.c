@@ -16,6 +16,11 @@
 #include "qcom_hostap_eloop.h"
 #ifdef CONFIG_WIFI_QCOM_P2P
 #include "qcom_wifi_p2p.h"           /* qcom_p2p_build_assoc_req_ie */
+#else
+/* qcom_p2p_is_enabled() lives in qcom_wifi_p2p_glue.c, which is only compiled
+ * when CONFIG_WIFI_QCOM_P2P=y. A plain-WPS build has no P2P stack to ask, so
+ * answer for it here instead of making every call site carry an #ifdef. */
+static inline bool qcom_p2p_is_enabled(void) { return false; }
 #endif
 #include "qapi_wlan_base.h"
 #include "qapi_wlan_param_group.h"   /* __QAPI_WLAN_PARAM_GROUP_WIRELESS_APP_IE */
@@ -94,6 +99,30 @@ static int qcom_wps_scan(const struct device *dev);
 static void reset_scan_state(void);
 static int  wps_rf_band_cb(void *ctx);
 static void wps_assoc_retry_fn(void *eloop_ctx, void *timeout_ctx);
+static void wps_psk_reconnect_fn(void *eloop_ctx, void *timeout_ctx);
+
+/*
+ * Arguments for the deferred PSK reconnect. Held in a file-scope struct
+ * rather than g_wps because qcom_wps_cancel() memsets that before the
+ * timeout fires, and allocating would need a free path on every error exit.
+ */
+static struct {
+    struct wps_credential cred;
+    uint8_t  bssid[WIFI_MAC_ADDR_LEN];
+    uint16_t channel;
+    uint8_t  device_id;
+    bool     pending;    /* timeout armed, connect not issued yet */
+    bool     in_flight;  /* connect issued, waiting for the result */
+    uint8_t  attempts;   /* connects issued so far */
+} s_psk_reconnect;
+
+/* The GO has just finished provisioning us over WPS and is re-arming its AP
+ * with the credentials it handed out, so the first Auth/Assoc after that can
+ * go unanswered. The WPS stage gets its retries via g_wps.assoc_retries, but
+ * by the time we reconnect with the PSK the WPS session has been cancelled
+ * and g_wps is cleared, so this stage needs its own budget. */
+#define WPS_PSK_RECONNECT_MAX_ATTEMPTS 4U
+#define WPS_PSK_RECONNECT_RETRY_SEC    2U
 
 static void wps_event_cb(void *ctx, enum wps_event event,
                           union wps_event_data *data)
@@ -213,6 +242,24 @@ static struct {
 #define WPS_MAX_PBC_REGISTRAR  8
 
 /*
+ * Assoc retry pacing for a freshly negotiated P2P GO. The peer still has to
+ * bring up its AP, so until it beacons our Assoc Request goes unanswered
+ * (AUTH_FAILED / IEEE80211_STATUS_TIMEOUT). A phone needs a second or two;
+ * the original 200 ms spacing burned all four attempts before that.
+ */
+#define WPS_ASSOC_RETRY_MAX        4
+#define WPS_ASSOC_RETRY_DELAY_SEC  2
+
+/*
+ * Delay between sending WSC_Done and starting the PSK reconnect. The
+ * reconnect first drops the open WPS association, which also drops the
+ * firmware's BSS entry for the GO, so it has to re-discover the GO by
+ * scanning -- and a GO that has just finished provisioning is not reliably
+ * beaconing yet (NO_NETWORK_AVAIL / "no valid bss").
+ */
+#define WPS_PSK_RECONNECT_DELAY_MS 1000
+
+/*
  * g_wps — WPS enrollee session state for QCC730.
  *
  * Design mirrors wpa_supplicant's WPS-related fields, stripped to
@@ -303,6 +350,18 @@ static struct {
 
     /* Assoc retry — for P2P GO that hasn't started beaconing yet */
     uint8_t                 assoc_retries;
+
+    /*
+     * Last EAP response we sent, replayed if the peer resends the same EAP id
+     * after missing it. Feeding the duplicate to wps_process_msg() again is
+     * an out-of-order message for the state machine, which NACKs and kills
+     * the session. The id is the only dedup key EAP gives us;
+     * last_eap_id_valid guards against a genuine id==0 request.
+     */
+    bool            last_eap_id_valid;
+    uint8_t         last_eap_id;
+    enum wsc_op_code last_eap_op_code;
+    struct wpabuf  *last_eap_payload;   /* NULL for Identity/payload-less */
 
     /* Optional scan filter — set by qcom_wps_start_pbc(), persists for the
      * full PBC session (all rescan rounds).  Cleared by qcom_wps_cancel()
@@ -532,6 +591,18 @@ static int wps_eap_tx(const uint8_t *bssid, uint8_t eap_id,
     }
 
     os_free(buf);
+
+    /* Remember it so wps_eap_rx_handle() can replay on a retransmit. Skip
+     * when we are already replaying the cached buffer (payload aliases it),
+     * otherwise the free below would release the buffer we are sending. */
+    if (ret >= 0 && payload != g_wps.last_eap_payload) {
+        wpabuf_free(g_wps.last_eap_payload);
+        g_wps.last_eap_payload   = payload ? wpabuf_dup(payload) : NULL;
+        g_wps.last_eap_id        = eap_id;
+        g_wps.last_eap_op_code   = op_code;
+        g_wps.last_eap_id_valid  = true;
+    }
+
     return ret;
 }
 
@@ -613,6 +684,21 @@ static void wps_eap_rx_handle(struct qcom_he_msg *base)
         LOG_DBG("wps_eap_rx: WSC op_code=0x%02x wsc_data_len=%zu",
                 op_code, wsc_data_len);
 
+        /*
+         * Retransmission: the peer re-sent the request we already answered
+         * (same EAP id). Replay the cached response instead of running the
+         * payload through wps_process_msg() a second time — the state
+         * machine has already advanced past this message and would treat it
+         * as out-of-order, reply WSC_NACK and tear the session down.
+         */
+        if (g_wps.last_eap_id_valid && eap_id == g_wps.last_eap_id) {
+            LOG_WRN("wps_eap_rx: duplicate EAP id=%u — replaying last response",
+                    eap_id);
+            wps_eap_tx(src_addr, eap_id, g_wps.last_eap_op_code,
+                       g_wps.last_eap_payload);
+            goto out;
+        }
+
         if (op_code == WSC_Start) {
             LOG_DBG("wps_eap_rx: WSC_Start received — building M1");
             enum wsc_op_code tx_op;
@@ -680,9 +766,11 @@ static void wps_eap_rx_handle(struct qcom_he_msg *base)
                             (int)cred.ssid_len, cred.ssid,
                             cred.auth_type, cred.key_len, ap_channel);
 
+                    /* Report the AKM the credential actually names, matching
+                     * what qcom_wps_connect_ap() programs below. */
                     enum wifi_security_type sec =
                         (cred.auth_type & WPS_AUTH_WPA2PSK) ?
-                            WIFI_SECURITY_TYPE_WPA_AUTO_PERSONAL :
+                            WIFI_SECURITY_TYPE_PSK :
                         (cred.auth_type & WPS_AUTH_WPAPSK) ?
                             WIFI_SECURITY_TYPE_WPA_PSK :
                             WIFI_SECURITY_TYPE_NONE;
@@ -694,9 +782,22 @@ static void wps_eap_rx_handle(struct qcom_he_msg *base)
 
                     /* wps_success was set in wps_cred_cb — cancel reads it to skip auto-disconnect */
                     qapi_WLAN_Disconnect(device_id);
-                    qcom_wps_connect_ap(device_id, ap_bssid,
-                                        cred.ssid, cred.ssid_len,
-                                        ap_channel, &cred);
+
+                    /* Defer the reconnect — see WPS_PSK_RECONNECT_DELAY_MS.
+                     * Runs on this same eloop thread, so blocking here is
+                     * not an option. */
+                    s_psk_reconnect.cred      = cred;
+                    s_psk_reconnect.channel   = ap_channel;
+                    s_psk_reconnect.device_id = device_id;
+                    memcpy(s_psk_reconnect.bssid, ap_bssid, WIFI_MAC_ADDR_LEN);
+                    s_psk_reconnect.pending   = true;
+
+                    LOG_INF("wps_eap_rx: PSK reconnect scheduled in %u ms",
+                            WPS_PSK_RECONNECT_DELAY_MS);
+                    eloop_register_timeout(WPS_PSK_RECONNECT_DELAY_MS / 1000,
+                                           (WPS_PSK_RECONNECT_DELAY_MS % 1000) * 1000,
+                                           wps_psk_reconnect_fn, NULL, NULL);
+                    qcom_hostap_wake();
                     goto out;
                 }
             } else {
@@ -1111,8 +1212,13 @@ int qcom_wps_connect_ap(uint8_t device_id, const uint8_t *bssid,
     uint8_t                psk_bin[WIFI_PSK_MAX_LEN] = {0};
 
     if (cred) {
+        /* Map to the exact AKM the credential names. WPA_WPA2_SAE_MIXED_E
+         * would also advertise SAE (it sets dot11AuthMode to SAE_AUTH |
+         * OPEN_AUTH), which a WPA2-PSK-only peer such as a P2P GO does not
+         * offer in its RSN IE — the AKM mismatch makes the 4-way handshake
+         * time out (AUTH_FAILED / reason 16). */
         if (cred->auth_type & WPS_AUTH_WPA2PSK)
-            qapi_auth = QAPI_WLAN_AUTH_WPA_WPA2_SAE_MIXED_E;
+            qapi_auth = QAPI_WLAN_AUTH_WPA2_PSK_E;
         else if (cred->auth_type & WPS_AUTH_WPAPSK)
             qapi_auth = QAPI_WLAN_AUTH_WPA_PSK_E;
         else
@@ -1174,7 +1280,27 @@ int qcom_wps_connect_ap(uint8_t device_id, const uint8_t *bssid,
                             __QAPI_WLAN_PARAM_GROUP_WIRELESS,
                             __QAPI_WLAN_PARAM_GROUP_WIRELESS_CHANNEL,
                             ch_param, sizeof(ch_param), false);
+        /*
+         * The call above only retunes the PHY; firmware takes its connect
+         * scan channel from WMI_CONNECT_CMD.num_channels, so set that too.
+         * With no hint cm_connect_cmd() falls back to SCAN_MULTI_CHANNEL and
+         * sweeps every channel looking for a BSS whose BSSID and channel we
+         * already know from GO Negotiation — measured A/B against a Huawei
+         * GO, the full sweep never finds it ("no valid bss" on every retry)
+         * while the pinned single-channel scan associates.
+         */
+        wlan_set_connect_channel(device_id, channel);
     }
+
+    /* Re-arm the firmware connect_pending flag. It relaxes the scan-time
+     * profile match in discovery.c (dc_profile_extract instead of
+     * dc_profile_check), which this connect still needs: the PSK reconnect
+     * after WPS M8 runs *after* qcom_wps_cancel() has cleared the flag, and
+     * with strict matching the GO's beacon is rejected, so the BSS never
+     * enters the table and the connect fails with "no valid bss".
+     * Safe for the open-assoc case too — qcom_wps_connect() sets the same
+     * flag just before calling us. */
+    wlan_set_wps_open_connect(device_id, channel);
 
     qapi_WLAN_Commit(device_id);
 
@@ -1537,6 +1663,21 @@ void qcom_wps_cancel(const struct device *dev)
     eloop_cancel_timeout(pbc_walk_timer_fn, ELOOP_ALL_CTX, ELOOP_ALL_CTX);
     eloop_cancel_timeout(session_timer_fn, ELOOP_ALL_CTX, ELOOP_ALL_CTX);
     eloop_cancel_timeout(wps_assoc_retry_fn, ELOOP_ALL_CTX, ELOOP_ALL_CTX);
+    /* Drop a deferred PSK reconnect unless this teardown is the successful
+     * WPS path that scheduled it (that path calls us before the timeout
+     * fires). Otherwise a cancelled or failed session would still go on to
+     * reconnect a moment later. */
+    if (!g_wps.wps_success) {
+        eloop_cancel_timeout(wps_psk_reconnect_fn, ELOOP_ALL_CTX, ELOOP_ALL_CTX);
+        s_psk_reconnect.pending = false;
+    }
+    /* in_flight is a latch that only a connect-completion event clears. If a
+     * teardown gets there first, nothing else ever will, and the next
+     * *ordinary* connect failure would be mistaken for this reconnect's
+     * result -- swallowing its CONN_FAIL and retrying against a stale GO.
+     * The success path schedules the reconnect after calling us, so clearing
+     * here cannot drop a live attempt. */
+    s_psk_reconnect.in_flight = false;
 
     nt_dpm_set_eap_enterprise_hook(NULL);
 
@@ -1558,6 +1699,10 @@ void qcom_wps_cancel(const struct device *dev)
         g_wps.l2 = NULL;
     }
 
+    /* The memset below only zeroes the pointer, so release it here. */
+    wpabuf_free(g_wps.last_eap_payload);
+    g_wps.last_eap_payload = NULL;
+
     bool succeeded = g_wps.wps_success;
 
     /* Clear connect_pending flag in firmware */
@@ -1576,12 +1721,20 @@ void qcom_wps_cancel(const struct device *dev)
     g_wps.cred_table = saved_cred_table;
     g_wps.cred_count = saved_cred_count;
 
-    wlan_drv_roaming_enable();
+    /* Roaming stays off for a P2P group. roam_handler() reconnects on a
+     * timer without looking at why the link went down, so re-enabling it
+     * here makes the DUT chase a GO that deliberately tore the group down
+     * (the group interface address is per-session anyway, so there is
+     * nothing to roam back to). qcom_p2p_disable() re-enables it when the
+     * P2P stack is torn down. For an ordinary AP this is unchanged. */
+    if (!qcom_p2p_is_enabled()) {
+        wlan_drv_roaming_enable();
+    }
 
     if (!succeeded) {
         qapi_WLAN_Disconnect(saved_device_id);
         /* Restore pre-WPS credentials so roaming can reconnect to the previous AP. */
-        if (s_pre_wps_conn.valid) {
+        if (s_pre_wps_conn.valid && !qcom_p2p_is_enabled()) {
             wlan_vdev_cxt_t *vdev = WLAN_STA_CXT;
             vdev->connect_cmd    = s_pre_wps_conn.connect_cmd;
             vdev->passphrase_cmd = s_pre_wps_conn.passphrase_cmd;
@@ -1600,8 +1753,107 @@ static void wps_assoc_retry_fn(void *eloop_ctx, void *timeout_ctx)
     }
 }
 
+/* Deferred PSK reconnect after WSC_Done — see WPS_PSK_RECONNECT_DELAY_MS. */
+static void wps_psk_reconnect_fn(void *eloop_ctx, void *timeout_ctx)
+{
+    (void)eloop_ctx; (void)timeout_ctx;
+
+    if (!s_psk_reconnect.pending) {
+        return;
+    }
+    s_psk_reconnect.pending = false;
+
+    s_psk_reconnect.attempts++;
+    s_psk_reconnect.in_flight = true;
+
+    LOG_INF("wps_psk_reconnect: SSID=%.*s ch=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x"
+            " attempt %u/%u",
+            (int)s_psk_reconnect.cred.ssid_len, s_psk_reconnect.cred.ssid,
+            s_psk_reconnect.channel,
+            s_psk_reconnect.bssid[0], s_psk_reconnect.bssid[1],
+            s_psk_reconnect.bssid[2], s_psk_reconnect.bssid[3],
+            s_psk_reconnect.bssid[4], s_psk_reconnect.bssid[5],
+            s_psk_reconnect.attempts, WPS_PSK_RECONNECT_MAX_ATTEMPTS);
+
+    if (qcom_wps_connect_ap(s_psk_reconnect.device_id, s_psk_reconnect.bssid,
+                            s_psk_reconnect.cred.ssid,
+                            s_psk_reconnect.cred.ssid_len,
+                            s_psk_reconnect.channel,
+                            &s_psk_reconnect.cred) != 0) {
+        /* qcom_wps_connect_ap() already armed the firmware's connect_pending
+         * (relaxed scan-time profile match) before failing. Nothing else
+         * clears it on this path -- qcom_wps_cancel() ran long ago -- and
+         * leaving it set keeps every later ordinary scan on the relaxed
+         * path. Same reasoning on the give-up path below. */
+        wlan_clear_wps_open_connect();
+        s_psk_reconnect.in_flight = false;
+        memset(&s_psk_reconnect, 0, sizeof(s_psk_reconnect));
+    }
+}
+
+bool qcom_wps_psk_reconnect_in_progress(void)
+{
+    return s_psk_reconnect.in_flight;
+}
+
+void qcom_wps_psk_reconnect_result(bool success, uint8_t reason_code)
+{
+    if (!s_psk_reconnect.in_flight) {
+        return;
+    }
+    s_psk_reconnect.in_flight = false;
+
+    if (success) {
+        LOG_INF("wps_psk_reconnect: joined the group on attempt %u",
+                s_psk_reconnect.attempts);
+        memset(&s_psk_reconnect, 0, sizeof(s_psk_reconnect));
+        return;
+    }
+
+    if (s_psk_reconnect.attempts >= WPS_PSK_RECONNECT_MAX_ATTEMPTS) {
+        LOG_ERR("wps_psk_reconnect: giving up after %u attempts"
+                " (reason=%u ch=%u)", s_psk_reconnect.attempts,
+                reason_code, s_psk_reconnect.channel);
+        wlan_clear_wps_open_connect();
+        memset(&s_psk_reconnect, 0, sizeof(s_psk_reconnect));
+        return;
+    }
+
+    LOG_WRN("wps_psk_reconnect: failed (reason=%u), retry %u/%u in %u s",
+            reason_code, s_psk_reconnect.attempts + 1,
+            WPS_PSK_RECONNECT_MAX_ATTEMPTS, WPS_PSK_RECONNECT_RETRY_SEC);
+
+    s_psk_reconnect.pending = true;
+    qcom_hostap_lock();
+    eloop_register_timeout(WPS_PSK_RECONNECT_RETRY_SEC, 0,
+                           wps_psk_reconnect_fn, NULL, NULL);
+    qcom_hostap_unlock();
+    qcom_hostap_wake();
+}
+
+/*
+ * Should a failed association be retried?
+ *
+ * Only when the GO simply has not answered yet (it is still bringing its AP
+ * up, so firmware reports a timeout). Anything else means the peer actively
+ * turned us away or tore the link down -- user cancelled on the phone,
+ * deauth/disassoc, profile mismatch -- and retrying just chases a peer that
+ * already said no.
+ */
+static bool wps_assoc_failure_is_retryable(uint8_t reason_code)
+{
+    switch (reason_code) {
+    case NO_NETWORK_AVAIL:  /* BSS not found yet — GO not beaconing */
+    case AUTH_FAILED:       /* no Auth response within the timeout */
+    case ASSOC_FAILED:      /* no Assoc response within the timeout */
+        return true;
+    default:
+        return false;
+    }
+}
+
 void qcom_wps_assoc_event(const struct device *dev, const uint8_t *bssid,
-                           bool success, uint8_t device_id)
+                           bool success, uint8_t device_id, uint8_t reason_code)
 {
     if (!g_wps.wps_ctx) {
         LOG_ERR("qcom_wps_assoc_event: wps_ctx not initialised");
@@ -1610,17 +1862,29 @@ void qcom_wps_assoc_event(const struct device *dev, const uint8_t *bssid,
     }
 
     if (!success) {
-        if (g_wps.assoc_retries < 4 && g_wps.target_found) {
+        if (!wps_assoc_failure_is_retryable(reason_code)) {
+            LOG_WRN("qcom_wps_assoc_event: peer refused/closed the link"
+                    " (reason=%u) — not retrying", reason_code);
+            post_deferred_cancel();
+            return;
+        }
+        if (g_wps.assoc_retries < WPS_ASSOC_RETRY_MAX && g_wps.target_found) {
             g_wps.assoc_retries++;
-            LOG_WRN("qcom_wps_assoc_event: assoc failed, retry %u/4",
-                    g_wps.assoc_retries);
+            LOG_WRN("qcom_wps_assoc_event: assoc failed (reason=%u),"
+                    " retry %u/%u in %u s", reason_code,
+                    g_wps.assoc_retries, WPS_ASSOC_RETRY_MAX,
+                    WPS_ASSOC_RETRY_DELAY_SEC);
             qcom_hostap_lock();
-            eloop_register_timeout(0, 200000, wps_assoc_retry_fn, NULL, NULL);
+            eloop_register_timeout(WPS_ASSOC_RETRY_DELAY_SEC, 0,
+                                   wps_assoc_retry_fn, NULL, NULL);
             qcom_hostap_unlock();
             qcom_hostap_wake();
             return;
         }
-        LOG_WRN("qcom_wps_assoc_event: assoc failed, giving up");
+        LOG_WRN("qcom_wps_assoc_event: assoc failed, giving up"
+                " (reason=%u retries=%u/%u ch=%u)", reason_code,
+                g_wps.assoc_retries, WPS_ASSOC_RETRY_MAX,
+                g_wps.target_ap.channel);
         post_deferred_cancel();
         return;
     }

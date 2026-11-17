@@ -62,6 +62,11 @@ int qcom_p2p_enable(const struct qcom_p2p_params *params);
  */
 int qcom_p2p_disable(void);
 
+/* True between qcom_p2p_enable() and qcom_p2p_disable(). Lets shared code
+ * (e.g. the WPS glue) tell a P2P group connection from an ordinary AP
+ * connection, since the two want different roaming behaviour. */
+bool qcom_p2p_is_enabled(void);
+
 /* Push P2P configuration updates after enable. Allowed runtime-mutable
  * fields:
  *   device_name, country, listen_reg_class, listen_channel,

@@ -405,14 +405,34 @@ static int station_connect_event(struct device *dev, qapi_WLAN_Join_Comp_Evt_t *
     if (qcom_wps_connect_in_progress()) {
         qcom_wps_assoc_event(dev, info->bssid,
                              connect_status == WIFI_STATUS_CONN_SUCCESS,
-                             dev_data->active_device);
+                             dev_data->active_device,
+                             info->reason_code);
         /* Skip normal connect path — credentials come via EAP-WSC (M1-M8). */
         return 0;
+    }
+    /* The PSK reconnect that follows WPS runs with the WPS session already
+     * cancelled, so the check above misses it and its failures used to go
+     * nowhere. Hand the result back so that stage can retry. On success fall
+     * through: this is a normal connection and the stack should see it. */
+    if (qcom_wps_psk_reconnect_in_progress()) {
+        bool ok = (connect_status == WIFI_STATUS_CONN_SUCCESS);
+
+        qcom_wps_psk_reconnect_result(ok, info->reason_code);
+        if (!ok) {
+            return 0;
+        }
     }
 #endif /* CONFIG_WIFI_QCOM_WPS */
 
     wifi_mgmt_raise_connect_result_event(iface, connect_status);
     if (bss->connected) {
+#ifdef CONFIG_WIFI_QCOM_WPS
+        /* The WPS PSK reconnect re-arms connect_pending (relaxed scan-time
+         * profile match) and the WPS session is already torn down by then,
+         * so this is the only place left to drop it. Leaving it set would
+         * keep later ordinary scans on the relaxed path. */
+        wlan_clear_wps_open_connect();
+#endif
 #if defined(CONFIG_WIFI_QCOM_AUTO_DHCPV4)
         /* Schedule DHCP start via work queue to avoid potential deadlock */
         g_dhcp_start_ctx.iface = iface;
@@ -495,6 +515,19 @@ static void station_disconnect_event(struct device *dev, qapi_WLAN_Join_Comp_Evt
     LOG_DBG("ssid = %s", dev_data->bss_status.ssid);
 
     bss->connected = false;
+
+#ifdef CONFIG_WIFI_QCOM_WPS
+    /* A WPA2-PSK join reports success at assoc-response time, so a 4-way
+     * handshake failure during the post-WPS reconnect arrives here as a
+     * disconnect, not as a failed connect. Without this the attempt gets no
+     * retry and in_flight is left set for the next ordinary connect to trip
+     * over. The event below is still raised -- we never had a link to lose,
+     * so it is cosmetic, but suppressing it would change plain-STA behaviour. */
+    if (qcom_wps_psk_reconnect_in_progress()) {
+        qcom_wps_psk_reconnect_result(false, private->reason_code);
+    }
+#endif
+
     wifi_mgmt_raise_disconnect_result_event(dev_data->iface, WIFI_REASON_DISCONN_SUCCESS);
 
     if (dev_mode == DEV_MODE_STATION_E) {
