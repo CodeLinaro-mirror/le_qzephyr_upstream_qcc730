@@ -1113,34 +1113,26 @@ static int qwifi_drv_scan(const struct device *dev, struct wifi_scan_params *par
         return -EINVAL;
     }
 
-    /* Translate Zephyr band_chan to QCC730 qapi channel_List instead of
-     * rejecting it.  This enables targeted single-channel scans (e.g.
-     * CH6 only during WiFiPAF commissioning) which complete in ~100 ms
-     * instead of the default full-band scan (~10-15 s).  The struct
-     * channel_List[1] holds exactly one entry; multi-channel callers
-     * would need a larger allocation, but the commissioning path only
-     * ever passes one channel hint (AP channel == NAN channel). */
+    /* [-c, --chans]: up to WIFI_MGMT_SCAN_CHAN_MAX_MANUAL channels, 2.4G/5G only.
+     * Also used for targeted single-channel scans (e.g. CH6 only during
+     * WiFiPAF commissioning), which complete in ~100 ms instead of the
+     * default full-band scan (~10-15 s). */
     for (uint8_t i = 0; i < WIFI_MGMT_SCAN_CHAN_MAX_MANUAL; i++) {
-	    if (params->band_chan[i].channel != 0) {
-		    scan_param.num_Channels  = 1;
-		    scan_param.channel_List[0] = params->band_chan[i].channel;
-		    LOG_INF("Targeted scan: ch=%u (band=%u)", scan_param.channel_List[0],
-			    params->band_chan[i].band);
-		    /* Warn (don't fail) if the caller passed more than one
-		     * channel hint -- only the first is honored above. */
-		    for (uint8_t j = i + 1; j < WIFI_MGMT_SCAN_CHAN_MAX_MANUAL; j++) {
-			    if (params->band_chan[j].channel != 0) {
-				    LOG_WRN("Targeted scan: multi-channel hint not "
-					    "supported, ignoring ch=%u (band=%u) and "
-					    "beyond; only first hint ch=%u is honored",
-					    params->band_chan[j].channel,
-					    params->band_chan[j].band,
-					    scan_param.channel_List[0]);
-				    break;
-			    }
-		    }
-		    break;
+	    const struct wifi_band_channel *bc = &params->band_chan[i];
+
+	    if (bc->channel == 0) {
+		continue;
 	    }
+	    if (scan_param.num_Channels >= ARRAY_SIZE(scan_param.channel_List)) {
+		LOG_WRN("Too many channels in [-c, --chans]");
+		return -EINVAL;
+	    }
+	    if ((bc->band != WIFI_FREQ_BAND_2_4_GHZ && bc->band != WIFI_FREQ_BAND_5_GHZ) ||
+		(params->bands != 0 && !(params->bands & BIT(bc->band)))) {
+		LOG_WRN("[-c, --chans] band %u not supported or not in [-b, --bands]", bc->band);
+		return -EINVAL;
+	    }
+	    scan_param.channel_List[scan_param.num_Channels++] = bc->channel;
     }
 
     dev_data->scan_cb = cb;
@@ -1159,7 +1151,12 @@ static int qwifi_drv_scan(const struct device *dev, struct wifi_scan_params *par
     }
 #endif
 
-    if (scan_param.ssid_Length || scan_param.num_Channels > 0 || scan_param.scan_Type) {
+    if (scan_param.ssid_Length || scan_param.num_Channels > 0 ||
+            scan_param.scan_Type != QAPI_WLAN_SCAN_TYPE_ALL_BANDS) {
+        /* scan_param must still be passed when only a band restriction
+         * (-b/--bands) or a channel list (-c/--chans) was requested, even
+         * without an SSID filter, or wlan_set_scan_param() sees a NULL
+         * scan_Params and falls back to scanning every channel. */
         ret = qapi_WLAN_Start_Scan(deviceId, &scan_param);
     } else {
         ret = qapi_WLAN_Start_Scan(deviceId, NULL);
