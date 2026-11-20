@@ -1065,11 +1065,6 @@ static int qwifi_drv_scan(const struct device *dev, struct wifi_scan_params *par
     qapi_Status_t ret = QAPI_OK;
     uint8_t deviceId = dev_data->active_device;
 
-#ifdef CONFIG_PM_DEVICE
-    pm_device_busy_set(dev);
-    qapi_WLAN_Stop_Check_Activity();
-#endif
-
     LOG_DBG("%s", __FUNCTION__);
     if (params->scan_type != WIFI_SCAN_TYPE_ACTIVE) {
 	LOG_WRN("Currently only supports active scanning...");
@@ -1151,6 +1146,14 @@ static int qwifi_drv_scan(const struct device *dev, struct wifi_scan_params *par
     }
 #endif
 
+    /* Only mark the device busy once the request has passed validation: a rejected
+     * request raises no firmware event, so nothing would restart the activity check
+     * and the device would stay busy (no BMPS sleep). */
+#ifdef CONFIG_PM_DEVICE
+    pm_device_busy_set(dev);
+    qapi_WLAN_Stop_Check_Activity();
+#endif
+
     if (scan_param.ssid_Length || scan_param.num_Channels > 0 ||
             scan_param.scan_Type != QAPI_WLAN_SCAN_TYPE_ALL_BANDS) {
         /* scan_param must still be passed when only a band restriction
@@ -1163,6 +1166,10 @@ static int qwifi_drv_scan(const struct device *dev, struct wifi_scan_params *par
     }
 
     if (ret != QAPI_OK) {
+#ifdef CONFIG_PM_DEVICE
+        /* No scan started, so no end event will restart the activity check */
+        qapi_WLAN_Start_Check_Activity();
+#endif
         return -EAGAIN;
     }
     return 0;
