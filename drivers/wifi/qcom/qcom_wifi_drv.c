@@ -819,6 +819,7 @@ static int qwifi_drv_disconnect(const struct device *dev)
 
 static int qwifi_drv_set_connect_chans(const struct device *dev, struct qcom_wifi_set_connect_chans_params *params);
 static int qwifi_drv_get_connect_chans(const struct device *dev, struct qcom_wifi_set_connect_chans_params *params);
+static int qwifi_drv_set_connect_chan_once(const struct device *dev, struct qcom_wifi_set_connect_chans_params *params);
 
 static int qwifi_drv_connect(const struct device *dev, struct wifi_connect_req_params *params)
 {
@@ -927,29 +928,60 @@ static int qwifi_drv_connect(const struct device *dev, struct wifi_connect_req_p
                             (void *)&channel, sizeof(channel), false);
     }
 
-    /* [-b, --band]: restrict the connect to that band, with or without [-c, --channel]
-     * (-c stays a start-channel hint inside the restricted list).
-     * The firmware drops channels not valid in the current regulatory domain.
-     * The filter persists (see qwifi set_connect_chans) until replaced. */
-    if (deviceId == QCOM_DEV_STA_ID && params->band != WIFI_FREQ_BAND_UNKNOWN) {
-        struct qcom_wifi_set_connect_chans_params band_chans = {0};
+    /* [-b, --band] / [-c, --channel]: restrict this connect only. The list is
+     * intersected with the user's connect filter (qwifi set_connect_chans), which
+     * is read but never modified. The firmware drops channels not valid in the
+     * current regulatory domain. */
+    if (deviceId == QCOM_DEV_STA_ID) {
+        struct qcom_wifi_set_connect_chans_params once = {0};
         uint8_t ch;
 
-        if (params->band == WIFI_FREQ_BAND_2_4_GHZ) {
+        if (params->channel != WIFI_CHANNEL_ANY) {
+            once.chans[once.num_chans++] = params->channel;
+        } else if (params->band == WIFI_FREQ_BAND_2_4_GHZ) {
             for (ch = 1; ch <= 14; ch++) {
-                band_chans.chans[band_chans.num_chans++] = ch;
+                once.chans[once.num_chans++] = ch;
             }
         } else if (params->band == WIFI_FREQ_BAND_5_GHZ) {
             static const uint8_t chans_5g[] = {36,  40,  44,  48,  52,  56,  60,  64,  100, 104, 108, 112, 116, 120,
                                                124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165, 169, 173, 177};
             for (ch = 0; ch < ARRAY_SIZE(chans_5g); ch++) {
-                band_chans.chans[band_chans.num_chans++] = chans_5g[ch];
+                once.chans[once.num_chans++] = chans_5g[ch];
             }
-        } else {
+        } else if (params->band != WIFI_FREQ_BAND_UNKNOWN) {
             LOG_WRN("band %d not supported for connect, not restricting", params->band);
         }
-        if (band_chans.num_chans && qwifi_drv_set_connect_chans(dev, &band_chans)) {
-            return -EINVAL;
+
+        if (once.num_chans) {
+            struct qcom_wifi_set_connect_chans_params user = {0};
+            uint8_t n = 0;
+            int err = qwifi_drv_get_connect_chans(dev, &user);
+
+            if (!err && user.num_chans) {
+                for (ch = 0; ch < once.num_chans; ch++) {
+                    if (memchr(user.chans, once.chans[ch], user.num_chans)) {
+                        once.chans[n++] = once.chans[ch];
+                    }
+                }
+                if (!n) {
+                    LOG_ERR("-b/-c has no channel in the connect filter, see 'qwifi set_connect_chans get'");
+                    err = -EINVAL;
+                }
+                once.num_chans = n;
+            }
+            if (err) {
+#ifdef CONFIG_PM_DEVICE
+                pm_device_busy_clear(dev);
+#endif
+                return err;
+            }
+        }
+        /* num_chans == 0 clears the previous connect's list */
+        if (qwifi_drv_set_connect_chan_once(dev, &once)) {
+#ifdef CONFIG_PM_DEVICE
+            pm_device_busy_clear(dev);
+#endif
+            return -EIO;
         }
     }
 
@@ -1785,6 +1817,35 @@ static int qwifi_drv_set_connect_chans(const struct device *dev, struct qcom_wif
                                             sizeof(filter), false);
     if (ret != QAPI_OK) {
         LOG_ERR("Failed to set connect channel filter (%u chans): %d", params->num_chans, ret);
+        return -EIO;
+    }
+    return 0;
+}
+
+/**
+ * @brief Set the channel list of the next connect only (-b/-c); the connect filter is untouched.
+ *
+ * @param dev Pointer to the driver device instance.
+ * @param params Channel list; num_chans == 0 clears it.
+ *
+ * @return 0 on success; negative error code on failure.
+ */
+static int qwifi_drv_set_connect_chan_once(const struct device *dev, struct qcom_wifi_set_connect_chans_params *params)
+{
+    qapi_WLAN_Connect_Chan_Filter_t once = {0};
+
+    ARG_UNUSED(dev);
+    if (params->num_chans > ARRAY_SIZE(once.channel)) {
+        return -EINVAL;
+    }
+    once.num_Channels = params->num_chans;
+    memcpy(once.channel, params->chans, params->num_chans);
+
+    qapi_Status_t ret = qapi_WLAN_Set_Param(QCOM_DEV_STA_ID, __QAPI_WLAN_PARAM_GROUP_WIRELESS,
+                                            __QAPI_WLAN_PARAM_GROUP_WIRELESS_CONNECT_CHAN_ONCE, &once, sizeof(once),
+                                            false);
+    if (ret != QAPI_OK) {
+        LOG_ERR("Failed to set per-connect channel list (%u chans): %d", params->num_chans, ret);
         return -EIO;
     }
     return 0;
