@@ -128,6 +128,7 @@ int qcom_p2p_reject(const uint8_t peer_mac[QCOM_P2P_MAC_LEN]);
  * Mirrors the auth-only flow wpa_cli exposes through "p2p_connect ... auth".
  * Authorization is one-shot: it is consumed on the first match. Pass
  * NULL or all-zero MAC to clear a previously-installed authorization.
+ * Returns 0 on success, -1 if P2P is not enabled (nothing is stored).
  */
 int qcom_p2p_authorize_invite(const uint8_t peer_mac[QCOM_P2P_MAC_LEN]);
 
@@ -205,7 +206,9 @@ int qcom_p2p_build_assoc_req_ie(const uint8_t bssid[QCOM_P2P_MAC_LEN],
                                 uint8_t *buf, size_t len);
 
 /* Toggle auto-authorization of unauthorized PBC GO Neg Requests (see
- * qcom_go_neg_req_rx). Defaults to enabled on every qcom_p2p_enable().
+ * qcom_go_neg_req_rx) and Invitation Requests (see qcom_invitation_process).
+ * The initial value comes from the params passed to qcom_p2p_enable() /
+ * qcom_p2p_apply_runtime_cfg(); the shell defaults it to enabled.
  * Disabling it falls back to the manual 'qwifi p2p connect ... pbc auth'
  * flow. Returns 0 on success, -1 if P2P is not enabled.
  */

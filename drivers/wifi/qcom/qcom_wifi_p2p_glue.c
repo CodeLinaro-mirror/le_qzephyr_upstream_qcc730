@@ -802,13 +802,46 @@ static void qcom_prov_disc_fail(void *ctx, const u8 *peer,
     (void)adv_id; (void)adv_mac; (void)deferred_session_resp;
 }
 
+/* Fallback GO Negotiation after a persistent invitation we declined with
+ * Status 8. hostap only reports the Invitation Response TX status through
+ * pending_action_state; if the peer's own GO Negotiation Request arrives
+ * first, that state is overwritten and invitation_received never fires. So
+ * the fallback is armed from qcom_invitation_process and runs from whichever
+ * of the two (callback or timer) comes first. */
+static u8 s_inv_fallback_peer[ETH_ALEN];
+static bool s_inv_fallback_pending;
+
+static void qcom_invite_fallback_run(void *eloop_ctx, void *user_ctx)
+{
+    struct qcom_p2p_ctx *c = &s_ctx;
+    const u8 *sa = s_inv_fallback_peer;
+
+    (void)eloop_ctx; (void)user_ctx;
+    if (!s_inv_fallback_pending || c->handle == NULL) {
+        return;
+    }
+    s_inv_fallback_pending = false;
+    eloop_cancel_timeout(qcom_invite_fallback_run, NULL, NULL);
+
+    LOG_WRN("P2P-INVITE: persistent, no cred, fallback GO Neg to "
+            "%02x:%02x:%02x:%02x:%02x:%02x",
+            sa[0], sa[1], sa[2], sa[3], sa[4], sa[5]);
+    p2p_stop_find(c->handle);
+    (void)qapi_WLAN_P2P_Stop_Find(0);
+    (void)qapi_WLAN_P2P_Cancel_Listen(0);
+    k_msleep(50);
+    qcom_p2p_action_tx_unblock(c);
+    (void)p2p_connect(c->handle, sa, WPS_PBC, 0,
+                      c->app_cfg.dev_addr, 0, 0, NULL, 0, 0, 0, 0);
+}
+
 /* Decide whether to accept an Invitation Request from `sa`. Modeled on
  * wpas_invitation_process (p2p_supplicant.c), trimmed to the GC-only
  * subset this FR implements:
  *
- *   - Persistent-group reinvocation: we have no on-device store of past
- *     groups, so we cannot honour a reinvocation request. Reject with
- *     P2P_SC_FAIL_UNKNOWN_GROUP. (wpa_s walks wpa_s->conf->ssid here.)
+ *   - Persistent-group reinvocation: without a stored credential we cannot
+ *     honour it. Reject with P2P_SC_FAIL_UNKNOWN_GROUP and arm a fallback
+ *     GO Negotiation towards the inviter (qcom_invite_fallback_run). (wpa_s walks wpa_s->conf->ssid here.)
  *
  *   - Active-group invitation (peer is already a GO and wants us to join
  *     as GC): we accept iff the user has pre-authorized this peer via
@@ -859,7 +892,12 @@ static u8 qcom_invitation_process(void *ctx, const u8 *sa, const u8 *bssid,
                 "%02x:%02x:%02x:%02x:%02x:%02x ssid=\"%.*s\"",
                 sa[0], sa[1], sa[2], sa[3], sa[4], sa[5],
                 (int)ssid_len, (const char *)ssid);
-        return P2P_SC_FAIL_INFO_CURRENTLY_UNAVAILABLE;
+        memcpy(s_inv_fallback_peer, sa, ETH_ALEN);
+        s_inv_fallback_pending = true;
+        eloop_cancel_timeout(qcom_invite_fallback_run, NULL, NULL);
+        eloop_register_timeout(0, 500000, qcom_invite_fallback_run,
+                               NULL, NULL);
+        return P2P_SC_FAIL_UNKNOWN_GROUP;
     }
 
     /* Auto-accept if pbc_auto_auth is on (covers both persistent and
@@ -938,17 +976,21 @@ static void qcom_invitation_received(void *ctx, const u8 *sa, const u8 *bssid,
         return;
     }
 
+    if (status == P2P_SC_FAIL_UNKNOWN_GROUP) {
+        /* Persistent-group invitation we cannot honour (Status 8 already
+         * sent). Fall back to a fresh GO Negotiation towards the inviter. */
+        qcom_invite_fallback_run(NULL, NULL);
+        return;
+    }
+
     if (status == P2P_SC_FAIL_INFO_CURRENTLY_UNAVAILABLE) {
-        LOG_WRN("P2P-INVITE: no cred, fallback GO Neg to "
-                "%02x:%02x:%02x:%02x:%02x:%02x",
-                sa[0], sa[1], sa[2], sa[3], sa[4], sa[5]);
-        p2p_stop_find(c->handle);
-        (void)qapi_WLAN_P2P_Stop_Find(0);
-        (void)qapi_WLAN_P2P_Cancel_Listen(0);
-        k_msleep(50);
-        qcom_p2p_action_tx_unblock(c);
-        (void)p2p_connect(c->handle, sa, WPS_PBC, 0,
-                          c->app_cfg.dev_addr, 0, 0, NULL, 0, 0, 0, 0);
+        /* P2P spec 3.1.5.2: the response was already sent; the decision is
+         * left to the user. Stay in find/listen so the peer can re-send the
+         * invitation after "qwifi p2p auth_invite <mac>". */
+        LOG_WRN("P2P-INVITATION-RECEIVED sa=%02x:%02x:%02x:%02x:%02x:%02x"
+                " op_freq=%d ssid=\"%.*s\" - pending user authorization",
+                sa[0], sa[1], sa[2], sa[3], sa[4], sa[5],
+                op_freq, (int)ssid_len, (const char *)ssid);
         return;
     }
 
@@ -1148,7 +1190,6 @@ int qcom_p2p_enable(const struct qcom_p2p_params *params)
     }
 
     memcpy(&s_ctx.app_cfg, params, sizeof(s_ctx.app_cfg));
-    s_ctx.app_cfg.pbc_auto_auth = true;
     s_ctx.action_tx_blocked = false;
 
     qapi_WLAN_Set_Param(QCOM_DEV_STA_ID,
@@ -1319,6 +1360,11 @@ int qcom_p2p_disable(void)
      * null-check the handle, so we want NULL to become visible only
      * after the eloop thread is joined. */
     qcom_hostap_lock();
+    /* The persistent-invite fallback timer is ours, not the p2p module's,
+     * so p2p_deinit does not cancel it. Drop it here so it cannot fire a
+     * GO Negotiation into the next enable. */
+    eloop_cancel_timeout(qcom_invite_fallback_run, NULL, NULL);
+    s_inv_fallback_pending = false;
     p2p_deinit(s_ctx.handle);
     qcom_hostap_unlock();
 
@@ -1388,15 +1434,9 @@ int qcom_p2p_apply_runtime_cfg(const struct qcom_p2p_params *params)
     s_ctx.wps.device_name[sizeof(s_ctx.wps.device_name) - 1] = '\0';
     memcpy(s_ctx.wps.data.pri_dev_type, params->pri_dev_type, WPS_DEV_TYPE_LEN);
     s_ctx.wps.data.config_methods = params->config_methods;
-    {
-        /* apply_cfg's params snapshot doesn't carry the live
-         * pbc_auto_auth value (the shell's own copy always leaves it
-         * default-initialized to false) — preserve the current setting
-         * across this memcpy instead of clobbering it. */
-        bool cur_pbc_auto_auth = s_ctx.app_cfg.pbc_auto_auth;
-        memcpy(&s_ctx.app_cfg, params, sizeof(s_ctx.app_cfg));
-        s_ctx.app_cfg.pbc_auto_auth = cur_pbc_auto_auth;
-    }
+    /* params carries the shell's live pbc_auto_auth (default true, updated
+     * by 'qwifi p2p set pbc_auto_auth'), so take it as-is. */
+    memcpy(&s_ctx.app_cfg, params, sizeof(s_ctx.app_cfg));
 
     LOG_INF("P2P runtime cfg applied (listen=%d op=%d name=%s)",
             params->listen_channel, params->op_channel, params->device_name);
@@ -1658,6 +1698,9 @@ int qcom_p2p_authorize_invite(const uint8_t peer_mac[QCOM_P2P_MAC_LEN])
      * Cortex-M4 only piecewise — take the lock to publish atomically.
      * is_zero_ether_addr / ether_addr_equal are pure reads, no lock
      * needed at the read side beyond what hostap already holds. */
+    if (s_ctx.handle == NULL) {
+        return -1;
+    }
     qcom_hostap_lock();
     if (peer_mac == NULL) {
         memset(s_ctx.auth_invite_peer, 0, ETH_ALEN);
