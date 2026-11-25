@@ -808,6 +808,12 @@ static void qcom_prov_disc_fail(void *ctx, const u8 *peer,
  * first, that state is overwritten and invitation_received never fires. So
  * the fallback is armed from qcom_invitation_process and runs from whichever
  * of the two (callback or timer) comes first. */
+/* Peer accepted through auth_invite, remembered briefly so that a repeated
+ * Invitation Request (our Response was lost) is accepted too. */
+#define QCOM_INV_REPEAT_WINDOW_MS 3000
+static u8 s_inv_accepted_peer[ETH_ALEN];
+static int64_t s_inv_accepted_ms;
+static bool s_inv_accepted_valid;
 static u8 s_inv_fallback_peer[ETH_ALEN];
 static bool s_inv_fallback_pending;
 
@@ -902,14 +908,27 @@ static u8 qcom_invitation_process(void *ctx, const u8 *sa, const u8 *bssid,
 
     /* Auto-accept if pbc_auto_auth is on (covers both persistent and
      * active-group invitations), or if the user pre-authorized this peer. */
-    if (c->app_cfg.pbc_auto_auth ||
-        (!is_zero_ether_addr(c->auth_invite_peer) &&
-         (ether_addr_equal(sa, c->auth_invite_peer) ||
-          (go_dev_addr && ether_addr_equal(go_dev_addr, c->auth_invite_peer))))) {
+    bool pre_auth = !is_zero_ether_addr(c->auth_invite_peer) &&
+                    (ether_addr_equal(sa, c->auth_invite_peer) ||
+                     (go_dev_addr && ether_addr_equal(go_dev_addr, c->auth_invite_peer)));
+    /* The authorization is one-shot, but the peer repeats its Request (with a
+     * new dialog token) when our Response did not reach it. Without this the
+     * repeat finds the authorization consumed and is answered Status 1. */
+    bool repeat = s_inv_accepted_valid &&
+                  ether_addr_equal(sa, s_inv_accepted_peer) &&
+                  (k_uptime_get() - s_inv_accepted_ms) < QCOM_INV_REPEAT_WINDOW_MS;
+
+    if (c->app_cfg.pbc_auto_auth || pre_auth || repeat) {
         LOG_WRN("P2P invitation: auto-accepting %02x:%02x:%02x:%02x:%02x:%02x"
-                " ssid=\"%.*s\"",
+                " ssid=\"%.*s\"%s",
                 sa[0], sa[1], sa[2], sa[3], sa[4], sa[5],
-                (int)ssid_len, (const char *)ssid);
+                (int)ssid_len, (const char *)ssid,
+                (repeat && !pre_auth) ? " (repeat of an accepted invitation)" : "");
+        if (pre_auth) {
+            memcpy(s_inv_accepted_peer, sa, ETH_ALEN);
+            s_inv_accepted_ms = k_uptime_get();
+            s_inv_accepted_valid = true;
+        }
         memset(c->auth_invite_peer, 0, ETH_ALEN);
         return P2P_SC_SUCCESS;
     }
@@ -1365,6 +1384,7 @@ int qcom_p2p_disable(void)
      * GO Negotiation into the next enable. */
     eloop_cancel_timeout(qcom_invite_fallback_run, NULL, NULL);
     s_inv_fallback_pending = false;
+    s_inv_accepted_valid = false;
     p2p_deinit(s_ctx.handle);
     qcom_hostap_unlock();
 
@@ -1702,6 +1722,7 @@ int qcom_p2p_authorize_invite(const uint8_t peer_mac[QCOM_P2P_MAC_LEN])
         return -1;
     }
     qcom_hostap_lock();
+    s_inv_accepted_valid = false; /* a new or cleared authorization ends the repeat window */
     if (peer_mac == NULL) {
         memset(s_ctx.auth_invite_peer, 0, ETH_ALEN);
         LOG_INF("P2P invitation pre-auth cleared");
