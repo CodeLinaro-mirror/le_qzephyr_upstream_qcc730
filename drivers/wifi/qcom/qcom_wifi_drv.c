@@ -2944,10 +2944,14 @@ static int qwifi_ps_drv_set_rx_filter_in_bmps(const struct device *dev, struct q
     int err = 0;
     uint8_t enable = param->enable;
 
-    qapi_bmps_rx_filter_enable(enable);
+    qapi_Status_t status = qapi_bmps_rx_filter_enable(enable);
+    if (status != QAPI_OK)
+        return -EIO;
 
-    if (enable) {
-        qapi_bmps_bcmc_rx_filter_cb_register(param->bmps_rx_filter_cb, NULL);
+    if (enable && param->bmps_rx_filter_cb) {
+        status = qapi_bmps_bcmc_rx_filter_cb_register(param->bmps_rx_filter_cb, NULL);
+        if (status != QAPI_OK)
+            return -EIO;
     }
 
     return err;
@@ -2960,16 +2964,14 @@ static int qwifi_ps_drv_set_bmps_enable(const struct device *dev, struct qcom_wi
     qapi_Status_t ret = qapi_bmps_cfg(param->enable, 0);
     if (ret) {
         LOG_ERR("fail to enable bmps. ret %d.", ret);
-        err = -EINVAL;
+        return (ret == QAPI_WLAN_ERR_EBUSY) ? -EBUSY : -EIO;
     }
 
 #if defined(CONFIG_WIFI_NM_WPA_SUPPLICANT) && !defined(CONFIG_WIFI_NM_WPA_SUPPLICANT_MINIMAL)
     /*
      * Pause/resume wpa_supplicant's wpas_periodic() 10s eloop timeout for
      * the duration of BMPS -- see wpas_bmps_pause_periodic() in
-     * wpa_supplicant.c.  Do this regardless of qapi_bmps_cfg()'s result so
-     * a failed disable-BMPS call cannot leave the periodic timer paused
-     * forever.
+     * wpa_supplicant.c. Only change it after the WLAN task accepts the command.
      *
      * Gated out of MINIMAL supplicant builds: zephyr_wifi_bmps_enter/exit()
      * live in supp_main.c, which the hostap CMakeLists only compiles in the
@@ -3265,17 +3267,18 @@ static int qwifi_drv_wnm_sleep(const struct device *dev,
 		    pm_policy_state_lock_is_active(PM_STATE_SUSPEND_TO_RAM, PM_ALL_SUBSTATES))
 			pm_policy_state_lock_put(PM_STATE_SUSPEND_TO_RAM, PM_ALL_SUBSTATES);
 #endif
-		return (rc == QAPI_OK) ? 0 : -EIO;
+		return (rc == QAPI_OK) ? 0 : (rc == QAPI_WLAN_ERR_EBUSY ? -EBUSY : -EIO);
 	} else {
 		qapi_Status_t rc = qapi_WLAN_Wnm_Sleep(1, 0);
 #ifdef CONFIG_PM
 		/* Re-lock S2RAM so Zephyr PM does not re-enter suspend immediately
 		 * after WNM sleep exit.  The lock is released again on the next
 		 * WNM sleep enter (mirrors the put above). */
-		if (!pm_policy_state_lock_is_active(PM_STATE_SUSPEND_TO_RAM, PM_ALL_SUBSTATES))
+		if (rc == QAPI_OK &&
+		    !pm_policy_state_lock_is_active(PM_STATE_SUSPEND_TO_RAM, PM_ALL_SUBSTATES))
 			pm_policy_state_lock_get(PM_STATE_SUSPEND_TO_RAM, PM_ALL_SUBSTATES);
 #endif
-		return (rc == QAPI_OK) ? 0 : -EIO;
+		return (rc == QAPI_OK) ? 0 : (rc == QAPI_WLAN_ERR_EBUSY ? -EBUSY : -EIO);
 	}
 }
 
@@ -3319,7 +3322,7 @@ static int qwifi_drv_wnm_set_enable(const struct device *dev, uint32_t enable)
 {
 	qapi_Status_t rc = qapi_WLAN_Wnm_Set_Enable((uint8_t)enable);
 
-	return (rc == QAPI_OK) ? 0 : -EIO;
+	return (rc == QAPI_OK) ? 0 : (rc == QAPI_WLAN_ERR_EBUSY ? -EBUSY : -EIO);
 }
 
 static int qwifi_drv_wnm_set_bss_max_idle(const struct device *dev, uint32_t m_seconds)
