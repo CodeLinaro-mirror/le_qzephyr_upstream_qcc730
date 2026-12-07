@@ -821,6 +821,18 @@ static int qwifi_drv_set_connect_chans(const struct device *dev, struct qcom_wif
 static int qwifi_drv_get_connect_chans(const struct device *dev, struct qcom_wifi_set_connect_chans_params *params);
 static int qwifi_drv_set_connect_chan_once(const struct device *dev, struct qcom_wifi_set_connect_chans_params *params);
 
+/* A connect rejected before qapi_WLAN_Commit() raises no firmware event, so nothing
+ * would restart the activity check and the device would stay busy (no BMPS sleep). */
+static void qwifi_drv_connect_abort(const struct device *dev)
+{
+#ifdef CONFIG_PM_DEVICE
+    pm_device_busy_clear(dev);
+    qapi_WLAN_Start_Check_Activity();
+#else
+    ARG_UNUSED(dev);
+#endif
+}
+
 static int qwifi_drv_connect(const struct device *dev, struct wifi_connect_req_params *params)
 {
     struct qwifi_drv_dev_data_t *dev_data = dev->data;
@@ -871,6 +883,7 @@ static int qwifi_drv_connect(const struct device *dev, struct wifi_connect_req_p
         /* wpa3_ent_mode is the sole AKM discriminator; mfp is intentionally ignored here —
          * Zephyr's default OPTIONAL must not silently upgrade WPA2-Enterprise to AKM5. */
         if (qcom_ent_setup_supplicant(dev, params)) {
+            qwifi_drv_connect_abort(dev);
             return -EINVAL;
         }
         if (params->wpa3_ent_mode == WIFI_WPA3_ENTERPRISE_ONLY) {
@@ -886,6 +899,7 @@ static int qwifi_drv_connect(const struct device *dev, struct wifi_connect_req_p
 #endif /* CONFIG_WIFI_QCOM_ENTERPRISE */
     default:
         LOG_ERR("Authentication method not supported");
+        qwifi_drv_connect_abort(dev);
         return -EIO;
     }
 
@@ -895,6 +909,7 @@ static int qwifi_drv_connect(const struct device *dev, struct wifi_connect_req_p
                                             &mode, sizeof(mode), false);
         if (ret) {
             LOG_ERR("set station mode fail");
+            qwifi_drv_connect_abort(dev);
             return -EINVAL;
         }
     }
@@ -917,6 +932,7 @@ static int qwifi_drv_connect(const struct device *dev, struct wifi_connect_req_p
     if (params->channel != WIFI_CHANNEL_ANY && params->band != WIFI_FREQ_BAND_UNKNOWN &&
         !wifi_utils_validate_chan(params->band, params->channel)) {
         LOG_ERR("channel %u does not belong to the requested band %d", params->channel, params->band);
+        qwifi_drv_connect_abort(dev);
         return -EINVAL;
     }
 
@@ -970,17 +986,13 @@ static int qwifi_drv_connect(const struct device *dev, struct wifi_connect_req_p
                 once.num_chans = n;
             }
             if (err) {
-#ifdef CONFIG_PM_DEVICE
-                pm_device_busy_clear(dev);
-#endif
+                qwifi_drv_connect_abort(dev);
                 return err;
             }
         }
         /* num_chans == 0 clears the previous connect's list */
         if (qwifi_drv_set_connect_chan_once(dev, &once)) {
-#ifdef CONFIG_PM_DEVICE
-            pm_device_busy_clear(dev);
-#endif
+            qwifi_drv_connect_abort(dev);
             return -EIO;
         }
     }
