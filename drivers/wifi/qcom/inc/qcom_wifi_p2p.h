@@ -67,6 +67,9 @@ int qcom_p2p_disable(void);
  * connection, since the two want different roaming behaviour. */
 bool qcom_p2p_is_enabled(void);
 
+/* Group join finished (connected, failed or abandoned). */
+void qcom_p2p_join_done(void);
+
 /* Push P2P configuration updates after enable. Allowed runtime-mutable
  * fields:
  *   device_name, country, listen_reg_class, listen_channel,

@@ -425,6 +425,9 @@ static int station_connect_event(struct device *dev, qapi_WLAN_Join_Comp_Evt_t *
     }
 #endif /* CONFIG_WIFI_QCOM_WPS */
 
+#ifdef CONFIG_WIFI_QCOM_P2P
+    qcom_p2p_join_done();
+#endif
     wifi_mgmt_raise_connect_result_event(iface, connect_status);
     if (bss->connected) {
 #ifdef CONFIG_WIFI_QCOM_WPS
@@ -516,6 +519,10 @@ static void station_disconnect_event(struct device *dev, qapi_WLAN_Join_Comp_Evt
     LOG_DBG("ssid = %s", dev_data->bss_status.ssid);
 
     bss->connected = false;
+
+#ifdef CONFIG_WIFI_QCOM_P2P
+    qcom_p2p_join_done();
+#endif
 
 #ifdef CONFIG_WIFI_QCOM_WPS
     /* A WPA2-PSK join reports success at assoc-response time, so a 4-way

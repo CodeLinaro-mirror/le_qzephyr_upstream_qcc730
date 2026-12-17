@@ -21,6 +21,7 @@
  * when CONFIG_WIFI_QCOM_P2P=y. A plain-WPS build has no P2P stack to ask, so
  * answer for it here instead of making every call site carry an #ifdef. */
 static inline bool qcom_p2p_is_enabled(void) { return false; }
+static inline void qcom_p2p_join_done(void) { }
 #endif
 #include "qapi_wlan_base.h"
 #include "qapi_wlan_param_group.h"   /* __QAPI_WLAN_PARAM_GROUP_WIRELESS_APP_IE */
@@ -241,14 +242,9 @@ static struct {
 
 #define WPS_MAX_PBC_REGISTRAR  8
 
-/*
- * Assoc retry pacing for a freshly negotiated P2P GO. The peer still has to
- * bring up its AP, so until it beacons our Assoc Request goes unanswered
- * (AUTH_FAILED / IEEE80211_STATUS_TIMEOUT). A phone needs a second or two;
- * the original 200 ms spacing burned all four attempts before that.
- */
-#define WPS_ASSOC_RETRY_MAX        4
-#define WPS_ASSOC_RETRY_DELAY_SEC  2
+/* A new or MCC GO may be off-channel for >1 s; keep retrying for its formation window. */
+#define WPS_ASSOC_RETRY_DELAY_MS   500
+#define WPS_ASSOC_RETRY_WINDOW_MS  15000
 
 /*
  * Delay between sending WSC_Done and starting the PSK reconnect. The
@@ -350,6 +346,7 @@ static struct {
 
     /* Assoc retry — for P2P GO that hasn't started beaconing yet */
     uint8_t                 assoc_retries;
+    uint32_t                assoc_start_ms;
 
     /*
      * Last EAP response we sent, replayed if the peer resends the same EAP id
@@ -1145,6 +1142,7 @@ int qcom_wps_start_from_bssid(const struct device *dev,
     g_wps.wps_success     = false;
     g_wps.scanning        = false;  /* no scan phase */
     g_wps.assoc_retries   = 0;
+    g_wps.assoc_start_ms  = k_uptime_get_32();
 
     /* Fill target_ap so wps_rf_band_cb() reads the correct channel for M1
      * RF Bands, and qcom_wps_assoc_event() has bssid to verify against. */
@@ -1670,6 +1668,7 @@ void qcom_wps_cancel(const struct device *dev)
     if (!g_wps.wps_success) {
         eloop_cancel_timeout(wps_psk_reconnect_fn, ELOOP_ALL_CTX, ELOOP_ALL_CTX);
         s_psk_reconnect.pending = false;
+        qcom_p2p_join_done();
     }
     /* in_flight is a latch that only a connect-completion event clears. If a
      * teardown gets there first, nothing else ever will, and the next
@@ -1816,6 +1815,7 @@ void qcom_wps_psk_reconnect_result(bool success, uint8_t reason_code)
                 reason_code, s_psk_reconnect.channel);
         wlan_clear_wps_open_connect();
         memset(&s_psk_reconnect, 0, sizeof(s_psk_reconnect));
+        qcom_p2p_join_done();
         return;
     }
 
@@ -1868,23 +1868,23 @@ void qcom_wps_assoc_event(const struct device *dev, const uint8_t *bssid,
             post_deferred_cancel();
             return;
         }
-        if (g_wps.assoc_retries < WPS_ASSOC_RETRY_MAX && g_wps.target_found) {
+        uint32_t elapsed = k_uptime_get_32() - g_wps.assoc_start_ms;
+
+        if (elapsed < WPS_ASSOC_RETRY_WINDOW_MS && g_wps.target_found) {
             g_wps.assoc_retries++;
             LOG_WRN("qcom_wps_assoc_event: assoc failed (reason=%u),"
-                    " retry %u/%u in %u s", reason_code,
-                    g_wps.assoc_retries, WPS_ASSOC_RETRY_MAX,
-                    WPS_ASSOC_RETRY_DELAY_SEC);
+                    " retry %u at %u ms", reason_code,
+                    g_wps.assoc_retries, elapsed);
             qcom_hostap_lock();
-            eloop_register_timeout(WPS_ASSOC_RETRY_DELAY_SEC, 0,
+            eloop_register_timeout(0, WPS_ASSOC_RETRY_DELAY_MS * 1000,
                                    wps_assoc_retry_fn, NULL, NULL);
             qcom_hostap_unlock();
             qcom_hostap_wake();
             return;
         }
         LOG_WRN("qcom_wps_assoc_event: assoc failed, giving up"
-                " (reason=%u retries=%u/%u ch=%u)", reason_code,
-                g_wps.assoc_retries, WPS_ASSOC_RETRY_MAX,
-                g_wps.target_ap.channel);
+                " (reason=%u retries=%u ch=%u)", reason_code,
+                g_wps.assoc_retries, g_wps.target_ap.channel);
         post_deferred_cancel();
         return;
     }

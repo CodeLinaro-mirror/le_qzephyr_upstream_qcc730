@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/sys/crc.h>
 
 #include "includes.h"
 #include "common.h"
@@ -71,6 +72,8 @@ static int qcom_hostap_post_p2p_action_tx_done(unsigned int freq,
 static const char *qcom_p2p_action_subtype_str(uint8_t category,
                                                const uint8_t *body,
                                                size_t body_len);
+static bool qcom_p2p_is_p2p_action(uint8_t category, const uint8_t *body,
+                                   size_t body_len);
 
 /*
  * All P2P-glue mutable state hangs off one file-scope context. Hostap
@@ -84,13 +87,17 @@ static const char *qcom_p2p_action_subtype_str(uint8_t category,
 struct qcom_p2p_tx_cache {
     /* Snapshot of the most recent P2P action TX. WMI_SEND_RAW_FRAME_EVTID
      * carries no payload, so qcom_send_action stashes the 4-tuple here
-     * and qcom_p2p_on_action_tx_done feeds it into p2p_send_action_cb.
-     * Single writer / single reader — both on the WMI dispatch task. */
+     * and handle_p2p_fw_tx_done feeds it into p2p_send_action_cb.
+     * Accessed only under the hostap lock. */
     unsigned int freq;
     uint8_t      dst[QCOM_P2P_MAC_LEN];
     uint8_t      src[QCOM_P2P_MAC_LEN];
     uint8_t      bssid[QCOM_P2P_MAC_LEN];
     uint8_t      valid;
+    uint8_t      subtype;   /* P2P public action subtype, 0xff if none */
+    uint8_t      token;
+    /* EVTIDs still owed by fw, one per accepted SEND_RAW, FIFO. */
+    uint8_t      outstanding;
 };
 
 struct qcom_p2p_wps_devinfo {
@@ -119,9 +126,8 @@ struct qcom_p2p_ctx {
      * strand the auth/assoc exchange on the operating channel. hostap can
      * still have queued retransmissions from the negotiation it just
      * finished, so refuse them here rather than hope they do not come.
-     * Cleared by qcom_p2p_action_tx_unblock() -- see that function for why
-     * every caller of p2p_connect() has to go through it -- and on
-     * p2p enable/disable. */
+     * Cleared when the join ends (qcom_p2p_join_done), by
+     * qcom_p2p_action_tx_unblock(), and on p2p enable/disable. */
     bool                          action_tx_blocked;
 };
 
@@ -230,6 +236,10 @@ static int qcom_p2p_scan(void *ctx, enum p2p_scan_type type, int freq,
     if (c == NULL || c->handle == NULL) {
         return -1;
     }
+    /* Busy during an action TX dwell, as cfg80211 is during ROC. */
+    if (c->last_tx.valid) {
+        return -1;
+    }
 
     num_freqs = qcom_p2p_build_freq_list(c->handle, type, freq, freqs);
 
@@ -319,16 +329,71 @@ static uint32_t qcom_p2p_freq_to_chan(unsigned int freq)
     return 0;
 }
 
+struct he_msg_p2p_fw_tx_done {
+    struct qcom_he_msg msg;
+    int                success;
+};
+
+static void qcom_p2p_tx_report(struct qcom_p2p_tx_cache *t, int success)
+{
+    t->valid = 0;
+    if (!success) {
+        LOG_WRN("P2P-TX-NOACK freq=%u", t->freq);
+    }
+    LOG_INF("P2P-ACTION-TX-DONE dst=%02x:%02x:%02x:%02x:%02x:%02x"
+            " tx_freq=%u success=%d",
+            t->dst[0], t->dst[1], t->dst[2], t->dst[3], t->dst[4], t->dst[5],
+            t->freq, success);
+    p2p_send_action_cb(s_ctx.handle, t->freq, t->dst, t->src, t->bssid,
+                       success ? P2P_SEND_ACTION_SUCCESS
+                               : P2P_SEND_ACTION_NO_ACK);
+}
+
+static void handle_p2p_fw_tx_done(struct qcom_he_msg *m)
+{
+    struct he_msg_p2p_fw_tx_done *e =
+        CONTAINER_OF(m, struct he_msg_p2p_fw_tx_done, msg);
+    struct qcom_p2p_tx_cache *t = &s_ctx.last_tx;
+
+    if (t->outstanding > 0) {
+        t->outstanding--;
+    }
+    if (t->outstanding > 0) {
+        LOG_INF("P2P-ACTION-TX-DONE for a superseded frame, ignored");
+    } else if (s_ctx.handle != NULL && t->valid) {
+        qcom_p2p_tx_report(t, e->success);
+    }
+    k_free(e);
+}
+
 void qcom_p2p_on_action_tx_done(int success)
+{
+    struct he_msg_p2p_fw_tx_done *e = k_malloc(sizeof(*e));
+
+    if (e == NULL) {
+        return;
+    }
+    e->msg.handle = handle_p2p_fw_tx_done;
+    e->success    = success;
+    if (qcom_hostap_post(&e->msg) != 0) {
+        k_free(e);
+    }
+}
+
+/* The peer's response proves our request was received. Report it before the
+ * response so hostap sees the order the spec exchange implies. */
+static void qcom_p2p_tx_done_by_rx(const uint8_t *sa, uint8_t cat,
+                                   const uint8_t *data, size_t data_len)
 {
     struct qcom_p2p_tx_cache *t = &s_ctx.last_tx;
 
-    if (!t->valid) {
+    if (!t->valid || t->subtype == 0xff ||
+        !qcom_p2p_is_p2p_action(cat, data, data_len) || data_len < 7 ||
+        data[5] != t->subtype + 1 || data[6] != t->token ||
+        memcmp(sa, t->dst, ETH_ALEN) != 0) {
         return;
     }
-    t->valid = 0;
-    (void)qcom_hostap_post_p2p_action_tx_done(t->freq, t->dst, t->src,
-                                              t->bssid, success);
+    qcom_p2p_tx_report(t, 1);
 }
 
 int qcom_p2p_build_assoc_req_ie(const uint8_t bssid[QCOM_P2P_MAC_LEN],
@@ -355,6 +420,12 @@ static void qcom_p2p_action_tx_unblock(struct qcom_p2p_ctx *c)
         LOG_INF("action TX re-armed for a new GO Negotiation");
         c->action_tx_blocked = false;
     }
+}
+
+void qcom_p2p_join_done(void)
+{
+    s_ctx.action_tx_blocked = false;
+    s_ctx.last_tx.outstanding = 0;
 }
 
 static int qcom_send_action(void *ctx, unsigned int freq, const u8 *dst,
@@ -430,6 +501,21 @@ static int qcom_send_action(void *ctx, unsigned int freq, const u8 *dst,
     memcpy(c->last_tx.src,   src,   QCOM_P2P_MAC_LEN);
     memcpy(c->last_tx.bssid, bssid, QCOM_P2P_MAC_LEN);
     c->last_tx.valid = 1;
+    c->last_tx.subtype = 0xff;
+    if (qcom_p2p_is_p2p_action(buf[0], &buf[1], len - 1) && len >= 8) {
+        switch (buf[6]) {
+        case P2P_GO_NEG_REQ:
+        case P2P_GO_NEG_RESP:
+        case P2P_INVITATION_REQ:
+        case P2P_DEV_DISC_REQ:
+        case P2P_PROV_DISC_REQ:
+            c->last_tx.subtype = buf[6];
+            c->last_tx.token   = buf[7];
+            break;
+        default:
+            break;
+        }
+    }
 
     LOG_WRN("P2P-TX-ACTION dst=%02x:%02x:%02x:%02x:%02x:%02x subtype=%s"
             " freq=%u wait=%u len=%zu",
@@ -443,6 +529,8 @@ static int qcom_send_action(void *ctx, unsigned int freq, const u8 *dst,
          * stash and drive tx_done immediately with failure. */
         c->last_tx.valid = 0;
         (void)qcom_hostap_post_p2p_action_tx_done(freq, dst, src, bssid, 0);
+    } else {
+        c->last_tx.outstanding++;
     }
 
     /* Report the TX as scheduled rather than already done: qapi_WLAN_P2P_
@@ -1056,6 +1144,15 @@ static void qcom_invitation_received(void *ctx, const u8 *sa, const u8 *bssid,
                         "%02x:%02x:%02x:%02x ch=%u)",
                         go_bssid[0], go_bssid[1], go_bssid[2],
                         go_bssid[3], go_bssid[4], go_bssid[5], channel);
+                return;
+            }
+            struct net_if *iface = net_if_get_first_wifi();
+
+            if (bssid && iface &&
+                qcom_wps_start_from_bssid(net_if_get_device(iface), bssid, ssid,
+                                          (uint8_t)ssid_len, channel) == 0) {
+                c->action_tx_blocked = true;
+                LOG_WRN("P2P-INVITE: WPS join active group ch=%u", channel);
                 return;
             }
         }
@@ -2187,12 +2284,42 @@ static const char *qcom_p2p_action_subtype_str(uint8_t category,
     }
 }
 
+/* Some peers resend an identical frame without the Retry bit. A real
+ * protocol retry carries a new dialog token, so equal bodies are dropped. */
+#define QCOM_P2P_RX_DUP_MS 100
+
+static bool qcom_p2p_rx_dup(const uint8_t *frame, size_t len)
+{
+    static uint8_t last_sa[ETH_ALEN];
+    static uint16_t last_sc;
+    static uint32_t last_crc, last_ms;
+    static bool last_valid;
+    uint16_t sc = WPA_GET_LE16(&frame[22]);
+    uint32_t crc = crc32_ieee(&frame[24], len - 24);
+    uint32_t now = k_uptime_get_32();
+    bool same_sa = last_valid && memcmp(last_sa, &frame[10], ETH_ALEN) == 0;
+    bool dup = same_sa &&
+               (((frame[1] & 0x08) && last_sc == sc) ||
+                (last_crc == crc && now - last_ms < QCOM_P2P_RX_DUP_MS));
+
+    memcpy(last_sa, &frame[10], ETH_ALEN);
+    last_sc = sc;
+    last_crc = crc;
+    last_ms = now;
+    last_valid = true;
+    return dup;
+}
+
 static void handle_p2p_rx_action(struct qcom_he_msg *m)
 {
     struct he_msg_p2p_rx_action *e =
         CONTAINER_OF(m, struct he_msg_p2p_rx_action, msg);
 
-    if (s_ctx.handle != NULL && e->frame != NULL && e->frame_len >= 25) {
+    if (e->frame != NULL && e->frame_len >= 25 &&
+        qcom_p2p_rx_dup(e->frame, e->frame_len)) {
+        LOG_WRN("P2P-RX-ACTION duplicate seq=%u dropped",
+                WPA_GET_LE16(&e->frame[22]) >> 4);
+    } else if (s_ctx.handle != NULL && e->frame != NULL && e->frame_len >= 25) {
         const uint8_t *da     = &e->frame[4];
         const uint8_t *sa     = &e->frame[10];
         const uint8_t *bssid  = &e->frame[16];
@@ -2220,6 +2347,7 @@ static void handle_p2p_rx_action(struct qcom_he_msg *m)
                     data_len > 0 ? data[0] : 0xff, e->freq, data_len);
         }
 
+        qcom_p2p_tx_done_by_rx(sa, cat, data, data_len);
         p2p_rx_action(s_ctx.handle, da, sa, bssid, cat, data, data_len,
                       (int)e->freq);
     }
@@ -2301,6 +2429,9 @@ static void handle_p2p_action_tx_done(struct qcom_he_msg *m)
     if (s_ctx.handle != NULL) {
         enum p2p_send_action_result res =
             e->success ? P2P_SEND_ACTION_SUCCESS : P2P_SEND_ACTION_NO_ACK;
+        if (!e->success) {
+            LOG_WRN("P2P-TX-NOACK freq=%u", e->freq);
+        }
         LOG_INF("P2P-ACTION-TX-DONE dst=%02x:%02x:%02x:%02x:%02x:%02x"
                 " tx_freq=%u success=%d",
                 e->dst[0], e->dst[1], e->dst[2], e->dst[3],
