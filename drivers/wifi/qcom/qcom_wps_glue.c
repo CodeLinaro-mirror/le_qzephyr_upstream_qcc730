@@ -101,6 +101,7 @@ static void reset_scan_state(void);
 static int  wps_rf_band_cb(void *ctx);
 static void wps_assoc_retry_fn(void *eloop_ctx, void *timeout_ctx);
 static void wps_psk_reconnect_fn(void *eloop_ctx, void *timeout_ctx);
+static void wps_reenroll_fn(void *eloop_ctx, void *timeout_ctx);
 
 /*
  * Arguments for the deferred PSK reconnect. Held in a file-scope struct
@@ -124,6 +125,14 @@ static struct {
  * and g_wps is cleared, so this stage needs its own budget. */
 #define WPS_PSK_RECONNECT_MAX_ATTEMPTS 4U
 #define WPS_PSK_RECONNECT_RETRY_SEC    2U
+
+/* An M2D means the registrar is not ready for us yet. A P2P GO only arms
+ * PBC once its user accepts the join, a few seconds after our PD, so the
+ * first M1 routinely gets M2D, EAP-Failure and Deauth. wpa_supplicant keeps
+ * re-enrolling for the rest of the walk time; so do we when the link drops
+ * after an M2D (see qcom_wps_link_lost). Per session, cleared on teardown. */
+#define WPS_REENROLL_DELAY_SEC 2U
+static bool s_m2d_seen;
 
 static void wps_event_cb(void *ctx, enum wps_event event,
                           union wps_event_data *data)
@@ -151,6 +160,7 @@ static void wps_event_cb(void *ctx, enum wps_event event,
             break;
         }
         LOG_WRN("wps_event_cb: M2D config_error=%u (%s)", cfg_err, reason);
+        s_m2d_seen = true;
         break;
     }
     case WPS_EV_FAIL: {
@@ -1661,6 +1671,8 @@ void qcom_wps_cancel(const struct device *dev)
     eloop_cancel_timeout(pbc_walk_timer_fn, ELOOP_ALL_CTX, ELOOP_ALL_CTX);
     eloop_cancel_timeout(session_timer_fn, ELOOP_ALL_CTX, ELOOP_ALL_CTX);
     eloop_cancel_timeout(wps_assoc_retry_fn, ELOOP_ALL_CTX, ELOOP_ALL_CTX);
+    eloop_cancel_timeout(wps_reenroll_fn, ELOOP_ALL_CTX, ELOOP_ALL_CTX);
+    s_m2d_seen = false;
     /* Drop a deferred PSK reconnect unless this teardown is the successful
      * WPS path that scheduled it (that path calls us before the timeout
      * fires). Otherwise a cancelled or failed session would still go on to
@@ -1750,6 +1762,60 @@ static void wps_assoc_retry_fn(void *eloop_ctx, void *timeout_ctx)
     if (g_wps.supp_pbc_active && g_wps.target_found) {
         qcom_wps_connect(g_wps.dev, &g_wps.target_ap);
     }
+}
+
+/* Drop the per-association EAP-WSC state and associate again; the PBC walk
+ * timer keeps running and bounds the retries. Eloop thread. */
+static void wps_reenroll_fn(void *eloop_ctx, void *timeout_ctx)
+{
+    (void)eloop_ctx; (void)timeout_ctx;
+
+    if (!g_wps.supp_pbc_active || !g_wps.target_found) {
+        return;
+    }
+    eloop_cancel_timeout(session_timer_fn, ELOOP_ALL_CTX, ELOOP_ALL_CTX);
+    nt_dpm_set_eap_enterprise_hook(NULL);
+    if (g_wps.eap_sta_added) {
+        nt_dpm_delete_sta(g_wps.eap_staid);
+        g_wps.eap_sta_added = false;
+        g_wps.eap_staid = 0;
+    }
+    if (g_wps.wps_data) {
+        wps_deinit(g_wps.wps_data);
+        g_wps.wps_data = NULL;
+    }
+    if (g_wps.l2) {
+        l2_packet_deinit(g_wps.l2);
+        g_wps.l2 = NULL;
+    }
+    wpabuf_free(g_wps.last_eap_payload);
+    g_wps.last_eap_payload  = NULL;
+    g_wps.last_eap_id_valid = false;
+    s_m2d_seen = false;
+
+    g_wps.assoc_retries  = 0;
+    g_wps.assoc_start_ms = k_uptime_get_32();
+    LOG_INF("wps_reenroll: associating to %.*s ch=%u again",
+            (int)g_wps.target_ap.ssid_len, g_wps.target_ap.ssid,
+            g_wps.target_ap.channel);
+    qcom_wps_connect(g_wps.dev, &g_wps.target_ap);
+}
+
+bool qcom_wps_link_lost(uint8_t reason_code)
+{
+    if (!g_wps.supp_pbc_active || g_wps.scanning || g_wps.wps_success ||
+        !g_wps.target_found || !s_m2d_seen) {
+        return false;
+    }
+    LOG_WRN("qcom_wps_link_lost: dropped after M2D (reason=%u), registrar"
+            " not ready - re-enrolling in %u s", reason_code,
+            WPS_REENROLL_DELAY_SEC);
+    qcom_hostap_lock();
+    eloop_register_timeout(WPS_REENROLL_DELAY_SEC, 0, wps_reenroll_fn,
+                           NULL, NULL);
+    qcom_hostap_unlock();
+    qcom_hostap_wake();
+    return true;
 }
 
 /* Deferred PSK reconnect after WSC_Done — see WPS_PSK_RECONNECT_DELAY_MS. */

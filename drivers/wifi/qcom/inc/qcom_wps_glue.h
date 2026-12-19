@@ -254,6 +254,18 @@ bool qcom_wps_psk_reconnect_in_progress(void);
  */
 void qcom_wps_psk_reconnect_result(bool success, uint8_t reason_code);
 
+/**
+ * qcom_wps_link_lost - Tell the glue the WPS association went down.
+ *
+ * When the registrar answered M2D (not ready, e.g. a P2P GO still waiting
+ * for its user to accept the join), schedules a fresh association within
+ * the PBC walk time instead of letting the session idle out.
+ *
+ * @reason_code  Firmware disconnect reason
+ * @return       true when a re-enrollment was scheduled
+ */
+bool qcom_wps_link_lost(uint8_t reason_code);
+
 #ifdef __cplusplus
 }
 #endif

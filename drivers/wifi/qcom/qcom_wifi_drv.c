@@ -520,9 +520,18 @@ static void station_disconnect_event(struct device *dev, qapi_WLAN_Join_Comp_Evt
 
     bss->connected = false;
 
-#ifdef CONFIG_WIFI_QCOM_P2P
-    qcom_p2p_join_done();
+    /* A WPS session re-enrolling after M2D is still the same group join:
+     * leave the P2P action TX block in place until it really ends. */
+    bool wps_reenroll = false;
+#ifdef CONFIG_WIFI_QCOM_WPS
+    wps_reenroll = qcom_wps_link_lost(private->reason_code);
 #endif
+#ifdef CONFIG_WIFI_QCOM_P2P
+    if (!wps_reenroll) {
+        qcom_p2p_join_done();
+    }
+#endif
+    (void)wps_reenroll;
 
 #ifdef CONFIG_WIFI_QCOM_WPS
     /* A WPA2-PSK join reports success at assoc-response time, so a 4-way

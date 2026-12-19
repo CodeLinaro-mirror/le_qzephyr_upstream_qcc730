@@ -25,6 +25,7 @@
 #include "common/ieee802_11_defs.h"
 
 #include "p2p/p2p.h"
+#include "p2p/p2p_i.h"
 #include "wps/wps.h"
 #include "utils/uuid.h"
 
@@ -914,6 +915,147 @@ static void qcom_sd_response(void *ctx, const u8 *sa, u16 update_indic,
     (void)ctx; (void)sa; (void)update_indic; (void)tlvs; (void)tlvs_len;
 }
 
+/* Join of an active group we were invited into, held back behind a
+ * Provision Discovery Request -- mirror of wpa_s->pending_pd_before_join.
+ * An Invitation into an active group does not arm the GO's registrar: the
+ * GO only learns that this device is about to enroll, and with which config
+ * method, from the PD (P2P spec 3.2.3). Starting WPS without it gets M1
+ * answered with M2D, then EAP-Failure and Deauth. The join starts on the PD
+ * Response, on a PD failure, or after QCOM_JOIN_PD_TIMEOUT_MS, whichever
+ * comes first. */
+#define QCOM_JOIN_PD_TIMEOUT_MS 3000
+static struct {
+    bool     pending;
+    u8       peer[ETH_ALEN];   /* GO P2P Device Address the PD went to */
+    u8       bssid[ETH_ALEN];
+    u8       ssid[SSID_MAX_LEN];
+    size_t   ssid_len;
+    uint16_t channel;
+} s_join_pd;
+
+static void qcom_join_pd_timeout(void *eloop_ctx, void *user_ctx);
+
+static void qcom_join_pd_cancel(void)
+{
+    if (s_join_pd.pending && s_ctx.handle) {
+        /* Stop hostap's own PD retransmissions too. */
+        p2p_reset_pending_pd(s_ctx.handle);
+    }
+    s_join_pd.pending = false;
+    eloop_cancel_timeout(qcom_join_pd_timeout, NULL, NULL);
+}
+
+/* A join into this group is already under way: the PD is out, or WPS is
+ * enrolling with its GO. The inviter repeats its Invitation Request when it
+ * misses our Response, and restarting the join for the repeat would find WPS
+ * busy and fall back to GO Negotiation, tearing the association down. */
+static bool qcom_join_in_progress(const u8 *bssid)
+{
+    if (!bssid || !ether_addr_equal(bssid, s_join_pd.bssid)) {
+        return false;
+    }
+#ifdef CONFIG_WIFI_QCOM_WPS
+    if (qcom_wps_connect_in_progress()) {
+        return true;
+    }
+#endif
+    return s_join_pd.pending;
+}
+
+static bool qcom_join_pd_match(const u8 *peer)
+{
+    return s_join_pd.pending && peer &&
+           (ether_addr_equal(peer, s_join_pd.peer) ||
+            ether_addr_equal(peer, s_join_pd.bssid));
+}
+
+static int qcom_join_start_wps(struct qcom_p2p_ctx *c, const u8 *bssid,
+                               const u8 *ssid, size_t ssid_len,
+                               uint16_t channel)
+{
+#ifdef CONFIG_WIFI_QCOM_WPS
+    struct net_if *iface = net_if_get_first_wifi();
+
+    if (iface &&
+        qcom_wps_start_from_bssid(net_if_get_device(iface), bssid, ssid,
+                                  (uint8_t)ssid_len, channel) == 0) {
+        c->action_tx_blocked = true;
+        LOG_WRN("P2P-INVITE: WPS join active group ch=%u", channel);
+        return 0;
+    }
+#else
+    (void)c; (void)bssid; (void)ssid; (void)ssid_len; (void)channel;
+#endif
+    return -1;
+}
+
+static void qcom_join_pd_done(const char *why)
+{
+    if (!s_join_pd.pending) {
+        return;
+    }
+    qcom_join_pd_cancel();
+    LOG_WRN("P2P-INVITE: join PD %s, starting WPS", why);
+    if (qcom_join_start_wps(&s_ctx, s_join_pd.bssid, s_join_pd.ssid,
+                            s_join_pd.ssid_len, s_join_pd.channel) < 0) {
+        LOG_ERR("P2P-INVITE: WPS join start failed");
+    }
+}
+
+static void qcom_join_pd_timeout(void *eloop_ctx, void *user_ctx)
+{
+    (void)eloop_ctx; (void)user_ctx;
+    qcom_join_pd_done("timed out");
+}
+
+/* Returns 0 when the PD is on its way and the join will follow from it. */
+static int qcom_join_pd_send(struct qcom_p2p_ctx *c, const u8 *go_dev_addr,
+                             const u8 *bssid, const u8 *ssid,
+                             size_t ssid_len, uint16_t channel, int op_freq)
+{
+    if (ssid_len > sizeof(s_join_pd.ssid)) {
+        return -1;
+    }
+    qcom_join_pd_cancel();
+    memcpy(s_join_pd.peer, go_dev_addr, ETH_ALEN);
+    memcpy(s_join_pd.bssid, bssid, ETH_ALEN);
+    memcpy(s_join_pd.ssid, ssid, ssid_len);
+    s_join_pd.ssid_len = ssid_len;
+    s_join_pd.channel  = channel;
+    s_join_pd.pending  = true;
+
+    /* The PD carries a P2P Group ID built from the GO peer entry's
+     * oper_ssid, which hostap only learns from a Beacon or Probe Response
+     * (wpa_supplicant gets one from its join scan). We skip that scan, so
+     * seed it from the Invitation; with an empty SSID the GO rejects the PD
+     * as an unknown group (status 2) and still does not arm PBC. */
+    {
+        struct p2p_device *dev = p2p_get_device(c->handle, go_dev_addr);
+
+        if (dev) {
+            memcpy(dev->oper_ssid, ssid, ssid_len);
+            dev->oper_ssid_len = ssid_len;
+        }
+    }
+
+    /* user_initiated_pd: hostap retransmits the PD until it is answered
+     * (the GO may still be off its channel after the Invitation); the
+     * timeout below caps that. */
+    if (p2p_prov_disc_req(c->handle, go_dev_addr, NULL,
+                          WPS_CONFIG_PUSHBUTTON, 1 /* join */, op_freq,
+                          1) < 0) {
+        s_join_pd.pending = false;
+        return -1;
+    }
+    eloop_register_timeout(0, QCOM_JOIN_PD_TIMEOUT_MS * 1000,
+                           qcom_join_pd_timeout, NULL, NULL);
+    LOG_WRN("P2P-INVITE: PD (join, PBC) to %02x:%02x:%02x:%02x:%02x:%02x"
+            " before WPS",
+            go_dev_addr[0], go_dev_addr[1], go_dev_addr[2],
+            go_dev_addr[3], go_dev_addr[4], go_dev_addr[5]);
+    return 0;
+}
+
 static void qcom_prov_disc_req(void *ctx, const u8 *peer, u16 config_methods,
                                const u8 *dev_addr, const u8 *pri_dev_type,
                                const char *dev_name, u16 supp_config_methods,
@@ -930,10 +1072,13 @@ static void qcom_prov_disc_req(void *ctx, const u8 *peer, u16 config_methods,
 
 static void qcom_prov_disc_resp(void *ctx, const u8 *peer, u16 config_methods)
 {
-    (void)ctx; (void)peer; (void)config_methods;
+    (void)ctx;
     LOG_WRN("P2P-PROV-DISC-RESP %02x:%02x:%02x:%02x:%02x:%02x config_methods=0x%x",
             peer[0], peer[1], peer[2], peer[3], peer[4], peer[5],
             (unsigned)config_methods);
+    if (qcom_join_pd_match(peer)) {
+        qcom_join_pd_done("answered");
+    }
 }
 
 static void qcom_prov_disc_fail(void *ctx, const u8 *peer,
@@ -941,8 +1086,14 @@ static void qcom_prov_disc_fail(void *ctx, const u8 *peer,
                                 u32 adv_id, const u8 *adv_mac,
                                 const char *deferred_session_resp)
 {
-    (void)ctx; (void)peer; (void)status;
+    (void)ctx;
     (void)adv_id; (void)adv_mac; (void)deferred_session_resp;
+    /* As wpas_prov_disc_fail: a failed PD does not stop the join, the GO
+     * may still have been armed some other way. */
+    if (qcom_join_pd_match(peer)) {
+        LOG_WRN("P2P-INVITE: join PD failed (status=%d)", (int)status);
+        qcom_join_pd_done("failed");
+    }
 }
 
 /* Fallback GO Negotiation after a persistent invitation we declined with
@@ -1124,6 +1275,13 @@ static void qcom_invitation_received(void *ctx, const u8 *sa, const u8 *bssid,
         const u8 *go_bssid = bssid ? bssid : sa;
         uint16_t channel = (uint16_t)qcom_p2p_freq_to_chan((unsigned int)op_freq);
 
+        if (qcom_join_in_progress(bssid)) {
+            LOG_WRN("P2P-INVITE: repeat invitation from %02x:%02x:%02x:%02x:"
+                    "%02x:%02x, join already in progress",
+                    sa[0], sa[1], sa[2], sa[3], sa[4], sa[5]);
+            return;
+        }
+
         LOG_WRN("P2P-INVITATION-ACCEPTED sa=%02x:%02x:%02x:%02x:%02x:%02x"
                 " op_freq=%d ch=%u ssid=\"%.*s\"",
                 sa[0], sa[1], sa[2], sa[3], sa[4], sa[5],
@@ -1146,14 +1304,25 @@ static void qcom_invitation_received(void *ctx, const u8 *sa, const u8 *bssid,
                         go_bssid[3], go_bssid[4], go_bssid[5], channel);
                 return;
             }
-            struct net_if *iface = net_if_get_first_wifi();
+            /* Some GOs (Huawei Mate10) leave the P2P Group ID's GO Device
+             * Address all-zero; the Invitation comes from the GO itself, so
+             * address the PD to the sender then. */
+            const u8 *pd_peer = (go_dev_addr && !is_zero_ether_addr(go_dev_addr))
+                                ? go_dev_addr : sa;
 
-            if (bssid && iface &&
-                qcom_wps_start_from_bssid(net_if_get_device(iface), bssid, ssid,
-                                          (uint8_t)ssid_len, channel) == 0) {
-                c->action_tx_blocked = true;
-                LOG_WRN("P2P-INVITE: WPS join active group ch=%u", channel);
-                return;
+            if (bssid) {
+                if (qcom_join_pd_send(c, pd_peer, bssid, ssid, ssid_len,
+                                      channel, op_freq) == 0) {
+                    return;
+                }
+                LOG_WRN("P2P-INVITE: join PD to %02x:%02x:%02x:%02x:%02x:%02x"
+                        " not sent, starting WPS without it",
+                        pd_peer[0], pd_peer[1], pd_peer[2],
+                        pd_peer[3], pd_peer[4], pd_peer[5]);
+                if (qcom_join_start_wps(c, bssid, ssid, ssid_len,
+                                        channel) == 0) {
+                    return;
+                }
             }
         }
 #endif
@@ -1553,6 +1722,7 @@ int qcom_p2p_disable(void)
     qcom_hostap_lock();
     qcom_go_neg_restart_cancel();
     qcom_go_neg_wait_clear();
+    qcom_join_pd_cancel();
     s_inv_accepted_valid = false;
     p2p_deinit(s_ctx.handle);
     qcom_hostap_unlock();
