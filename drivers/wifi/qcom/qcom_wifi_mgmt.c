@@ -663,6 +663,25 @@ static int wifi_set_sap_csa(uint64_t mgmt_request, struct net_if *iface,
 	return api->set_sap_csa(dev, params);
 }
 NET_MGMT_REGISTER_REQUEST_HANDLER(NET_REQUEST_WIFI_QCOM_SET_SAP_CSA, wifi_set_sap_csa);
+
+static int wifi_set_sap_ecsa_enable(uint64_t mgmt_request, struct net_if *iface,
+				    void *data, size_t len)
+{
+	const struct device *dev = net_if_get_device(iface);
+	const struct qcom_wifi_mgmt_ops *api = get_qcom_wifi_api(iface);
+	struct qcom_wifi_sap_ecsa_enable_params *params = data;
+
+	if (api == NULL || api->set_sap_ecsa_enable == NULL) {
+		return -ENOTSUP;
+	}
+	/* No admin-up check: the setting is only accepted while SAP is not started */
+	if (!data || len != sizeof(*params)) {
+		return -EINVAL;
+	}
+
+	return api->set_sap_ecsa_enable(dev, params);
+}
+NET_MGMT_REGISTER_REQUEST_HANDLER(NET_REQUEST_WIFI_QCOM_SET_SAP_ECSA_ENABLE, wifi_set_sap_ecsa_enable);
 static int wifi_set_operation_mode(uint64_t mgmt_request, struct net_if *iface,
 				  void *data, size_t len)
 {

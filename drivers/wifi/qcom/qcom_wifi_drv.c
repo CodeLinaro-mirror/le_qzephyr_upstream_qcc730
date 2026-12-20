@@ -2168,8 +2168,9 @@ static int qwifi_drv_set_sap_csa(const struct device *dev, struct qcom_wifi_csa_
     struct qwifi_drv_dev_data_t *dev_data = dev->data;
     uint8_t dev_id = dev_data->active_device;
 
-    /* not support 6G, default is false */
-    qapi_Status_t ret = qapi_WLAN_Sap_Csa(dev_id, params->switch_mode, params->new_channel, false, params->switch_count);
+    /* 6G is only accepted by FW when SAP ECSA is enabled */
+    qapi_Status_t ret = qapi_WLAN_Sap_Csa(dev_id, params->switch_mode, params->new_channel,
+                                          params->is_6g ? 1 : 0, params->switch_count);
     if (ret != QAPI_OK) {
         LOG_ERR("Failed to CSA, ret %d, switch mode %d, switch channel number %d, channel switch count %d",
                 ret, params->switch_mode, params->new_channel, params->switch_count);
@@ -2177,6 +2178,21 @@ static int qwifi_drv_set_sap_csa(const struct device *dev, struct qcom_wifi_csa_
     }
 
     return ret;
+}
+
+static int qwifi_drv_set_sap_ecsa_enable(const struct device *dev,
+                                         struct qcom_wifi_sap_ecsa_enable_params *params)
+{
+    ARG_UNUSED(dev);
+
+    /* FW only accepts this while SAP is not started; reject is logged by FW only */
+    qapi_Status_t ret = qapi_WLAN_Sap_Set_Ecsa_Enable(params->enable ? 1 : 0);
+    if (ret != QAPI_OK) {
+        LOG_ERR("Failed to set SAP ECSA enable %d, ret %d", params->enable, ret);
+        return -EIO;
+    }
+
+    return 0;
 }
 
 /**
@@ -3609,6 +3625,7 @@ static int qwifi_drv_dev_init(const struct device *dev)
         .set_amsdu_rx       = qwifi_drv_set_amsdu_rx,
         .set_rate           = qwifi_drv_set_rate,
         .set_sap_csa        = qwifi_drv_set_sap_csa,
+        .set_sap_ecsa_enable = qwifi_drv_set_sap_ecsa_enable,
 
         .get_rts_cts        = qwifi_drv_get_rts_cts,
         .get_rts_rate       = qwifi_drv_get_rts_rate,

@@ -118,6 +118,8 @@ enum qcom_net_request_wifi_cmd {
 	NET_REQUEST_WIFI_CMD_QCOM_SET_CONNECT_CHANS,
 	/** Get STA connect channel filter */
 	NET_REQUEST_WIFI_CMD_QCOM_GET_CONNECT_CHANS,
+	/** Enable/disable SAP ECSA (only accepted while SAP is not started) */
+	NET_REQUEST_WIFI_CMD_QCOM_SET_SAP_ECSA_ENABLE,
 	NET_REQUEST_WIFI_CMD_QCOM_MAX,
 };
 
@@ -287,6 +289,11 @@ NET_MGMT_DEFINE_REQUEST_HANDLER(NET_REQUEST_WIFI_QCOM_SET_CONNECT_CHANS);
 #define NET_REQUEST_WIFI_QCOM_GET_CONNECT_CHANS					\
 	(NET_WIFI_BASE | NET_REQUEST_WIFI_CMD_QCOM_GET_CONNECT_CHANS)
 NET_MGMT_DEFINE_REQUEST_HANDLER(NET_REQUEST_WIFI_QCOM_GET_CONNECT_CHANS);
+
+/** Enable/disable SAP ECSA */
+#define NET_REQUEST_WIFI_QCOM_SET_SAP_ECSA_ENABLE					\
+	(NET_WIFI_BASE | NET_REQUEST_WIFI_CMD_QCOM_SET_SAP_ECSA_ENABLE)
+NET_MGMT_DEFINE_REQUEST_HANDLER(NET_REQUEST_WIFI_QCOM_SET_SAP_ECSA_ENABLE);
 
 /** Eable BMPS */
 #define NET_REQUEST_WIFI_PM_QCOM_SET_BMPS_ENABLE					\
@@ -598,6 +605,14 @@ struct qcom_wifi_csa_params {
 	uint8_t switch_count;
 	/** New Channel Number */
 	uint16_t new_channel;
+	/** New channel is a 6G channel (only accepted by FW when SAP ECSA is enabled) */
+	uint8_t is_6g;
+};
+
+/** SAP ECSA enable */
+struct qcom_wifi_sap_ecsa_enable_params {
+	/** 0: disable, 1: enable */
+	uint8_t enable;
 };
 /**
  * @brief Set Operation Mode parameters
@@ -1242,6 +1257,18 @@ struct qcom_wifi_mgmt_ops {
 	 * @return 0 if ok, < 0 if error.
 	 */
 	int (*set_sap_csa)(const struct device *dev, struct qcom_wifi_csa_params *params);
+	/**
+	 * @brief Enable/disable SAP ECSA.
+	 *
+	 * Calls qapi_WLAN_Sap_Set_Ecsa_Enable. FW only accepts it while SAP
+	 * is not started; a reject is only reported by FW error log.
+	 *
+	 * @param dev Pointer to the driver device instance.
+	 * @param params Enable parameters.
+	 * @return 0 if queued, < 0 if error.
+	 */
+	int (*set_sap_ecsa_enable)(const struct device *dev,
+		    struct qcom_wifi_sap_ecsa_enable_params *params);
 	/** Set Operation Mode for Wi-Fi networks
 	 *
 	 * @param dev Pointer to the device structure for the driver instance.
