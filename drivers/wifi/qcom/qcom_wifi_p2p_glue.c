@@ -60,6 +60,7 @@ LOG_MODULE_REGISTER(qcom_p2p_glue, QCOM_P2P_GLUE_LOG_LEVEL);
  * realistically needs to reply (see qcom_send_action). Milliseconds. */
 #define QCOM_P2P_ACTION_DWELL_DEFAULT_MS 500U
 #define QCOM_P2P_ACTION_DWELL_MIN_MS     500U
+#define QCOM_P2P_ACTION_DWELL_CONF_MS    50U
 
 /* Forward declarations for posters whose definitions live alongside the
  * other WMI -> hostap event entry points at the end of this file. */
@@ -487,6 +488,11 @@ static int qcom_send_action(void *ctx, unsigned int freq, const u8 *dst,
     rp.wait_time_ms = wait_time ? wait_time : QCOM_P2P_ACTION_DWELL_DEFAULT_MS;
     if (rp.wait_time_ms < QCOM_P2P_ACTION_DWELL_MIN_MS) {
         rp.wait_time_ms = QCOM_P2P_ACTION_DWELL_MIN_MS;
+    }
+    /* No reply to a Confirmation: report TX status early for a timely resend. */
+    if (qcom_p2p_is_p2p_action(buf[0], &buf[1], len - 1) && len >= 8 &&
+        buf[6] == P2P_GO_NEG_CONF) {
+        rp.wait_time_ms = QCOM_P2P_ACTION_DWELL_CONF_MS;
     }
     rp.num_tries    = 7;
     memcpy(rp.dst,   dst,   6);
