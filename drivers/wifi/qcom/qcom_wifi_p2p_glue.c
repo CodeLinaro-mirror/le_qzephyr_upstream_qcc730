@@ -1793,9 +1793,13 @@ int qcom_p2p_apply_runtime_cfg(const struct qcom_p2p_params *params)
     s_ctx.wps.device_name[sizeof(s_ctx.wps.device_name) - 1] = '\0';
     memcpy(s_ctx.wps.data.pri_dev_type, params->pri_dev_type, WPS_DEV_TYPE_LEN);
     s_ctx.wps.data.config_methods = params->config_methods;
-    /* params carries the shell's live pbc_auto_auth (default true, updated
-     * by 'qwifi p2p set pbc_auto_auth'), so take it as-is. */
-    memcpy(&s_ctx.app_cfg, params, sizeof(s_ctx.app_cfg));
+    {
+        uint8_t dev_addr[QCOM_P2P_MAC_LEN];
+
+        memcpy(dev_addr, s_ctx.app_cfg.dev_addr, QCOM_P2P_MAC_LEN);
+        memcpy(&s_ctx.app_cfg, params, sizeof(s_ctx.app_cfg));
+        memcpy(s_ctx.app_cfg.dev_addr, dev_addr, QCOM_P2P_MAC_LEN);
+    }
 
     LOG_INF("P2P runtime cfg applied (listen=%d op=%d name=%s)",
             params->listen_channel, params->op_channel, params->device_name);
