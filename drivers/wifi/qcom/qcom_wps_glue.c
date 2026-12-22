@@ -357,6 +357,7 @@ static struct {
     /* Assoc retry — for P2P GO that hasn't started beaconing yet */
     uint8_t                 assoc_retries;
     uint32_t                assoc_start_ms;
+    uint16_t                hint_channel;
 
     /*
      * Last EAP response we sent, replayed if the peer resends the same EAP id
@@ -1161,6 +1162,7 @@ int qcom_wps_start_from_bssid(const struct device *dev,
     memcpy(g_wps.target_ap.ssid,  ssid,  ssid_len);
     g_wps.target_ap.ssid_len = ssid_len;
     g_wps.target_ap.channel  = channel;
+    g_wps.hint_channel       = channel;
     g_wps.target_found       = true;
 
     qcom_hostap_lock();
@@ -1918,6 +1920,22 @@ static bool wps_assoc_failure_is_retryable(uint8_t reason_code)
     }
 }
 
+/* The GO may not be on the hinted channel; rotate after a few misses. */
+#define WPS_ASSOC_HINT_TRIES 3U
+
+static void wps_assoc_pick_channel(void)
+{
+    static const uint16_t go_ch[] = { 36, 40, 44, 48, 149, 153, 157, 161, 1, 6, 11 };
+    uint16_t hint = g_wps.hint_channel;
+    uint32_t n;
+
+    if (hint == 0 || g_wps.assoc_retries < WPS_ASSOC_HINT_TRIES) {
+        return;
+    }
+    n = (g_wps.assoc_retries - WPS_ASSOC_HINT_TRIES) % (ARRAY_SIZE(go_ch) + 1);
+    g_wps.target_ap.channel = (n < ARRAY_SIZE(go_ch)) ? go_ch[n] : hint;
+}
+
 void qcom_wps_assoc_event(const struct device *dev, const uint8_t *bssid,
                            bool success, uint8_t device_id, uint8_t reason_code)
 {
@@ -1938,9 +1956,10 @@ void qcom_wps_assoc_event(const struct device *dev, const uint8_t *bssid,
 
         if (elapsed < WPS_ASSOC_RETRY_WINDOW_MS && g_wps.target_found) {
             g_wps.assoc_retries++;
+            wps_assoc_pick_channel();
             LOG_WRN("qcom_wps_assoc_event: assoc failed (reason=%u),"
-                    " retry %u at %u ms", reason_code,
-                    g_wps.assoc_retries, elapsed);
+                    " retry %u at %u ms ch=%u", reason_code,
+                    g_wps.assoc_retries, elapsed, g_wps.target_ap.channel);
             qcom_hostap_lock();
             eloop_register_timeout(0, WPS_ASSOC_RETRY_DELAY_MS * 1000,
                                    wps_assoc_retry_fn, NULL, NULL);
