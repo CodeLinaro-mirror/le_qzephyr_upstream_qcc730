@@ -828,8 +828,8 @@ static int qwifi_drv_set_connect_chans(const struct device *dev, struct qcom_wif
 static int qwifi_drv_get_connect_chans(const struct device *dev, struct qcom_wifi_set_connect_chans_params *params);
 static int qwifi_drv_set_connect_chan_once(const struct device *dev, struct qcom_wifi_set_connect_chans_params *params);
 
-/* A connect rejected before qapi_WLAN_Commit() raises no firmware event, so nothing
- * would restart the activity check and the device would stay busy (no BMPS sleep). */
+/* A rejected connect request raises no firmware event, so nothing would restart
+ * the activity check and the device would stay busy (no BMPS sleep). */
 static void qwifi_drv_connect_abort(const struct device *dev)
 {
 #ifdef CONFIG_PM_DEVICE
@@ -1036,7 +1036,12 @@ static int qwifi_drv_connect(const struct device *dev, struct wifi_connect_req_p
         wlan_clear_privacy(deviceId);
     }
 
-    qapi_WLAN_Commit(deviceId);
+    qapi_Status_t ret = qapi_WLAN_Commit(deviceId);
+    if (ret != QAPI_OK) {
+        LOG_ERR("Failed to request connection (%d)", ret);
+        qwifi_drv_connect_abort(dev);
+        return (ret == QAPI_WLAN_ERR_EBUSY) ? -EBUSY : -EIO;
+    }
 
     return 0;
 }
