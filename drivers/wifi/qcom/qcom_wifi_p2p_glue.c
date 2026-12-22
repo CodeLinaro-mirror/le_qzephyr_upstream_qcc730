@@ -1126,6 +1126,14 @@ static bool qcom_invite_fallback_busy(const u8 *sa)
                 sa[0], sa[1], sa[2], sa[3], sa[4], sa[5]);
         return true;
     }
+    /* Peer sent GO Neg Req after its Invitation; the deferred authorize
+     * restarts GO Neg, so the fallback must not cancel it. */
+    if (s_go_neg_auth.pending && ether_addr_equal(s_go_neg_auth.peer_addr, sa)) {
+        LOG_WRN("P2P-INVITE: GO Neg auto-authorize pending for "
+                "%02x:%02x:%02x:%02x:%02x:%02x, fallback skipped",
+                sa[0], sa[1], sa[2], sa[3], sa[4], sa[5]);
+        return true;
+    }
     return false;
 }
 
