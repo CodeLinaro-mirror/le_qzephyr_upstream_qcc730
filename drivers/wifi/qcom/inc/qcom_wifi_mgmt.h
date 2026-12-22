@@ -440,7 +440,7 @@ struct qcom_wifi_get_slot_time_params {
 
 /** Set RTS/CTS enable parameters */
 struct qcom_wifi_set_rts_cts_params {
-	/** RTS/CTS control flag: 1 enable, 0 disable */
+	/** RTS/CTS control: WIFI_RTS_CTS_ON / _OFF / _AUTO (libwifi/wmi.h) */
 	uint32_t enable;
 };
 
