@@ -16,6 +16,7 @@ LOG_MODULE_REGISTER(qwifi_drv, CONFIG_WIFI_LOG_LEVEL);
 #include <zephyr/net/net_pkt.h>
 #include <zephyr/net/net_if.h>
 #include <zephyr/net/wifi_mgmt.h>
+#include <zephyr/net/wifi_utils.h>
 #include <zephyr/device.h>
 #include <soc.h>
 #include "qapi_lowpower.h"
@@ -405,14 +406,37 @@ static int station_connect_event(struct device *dev, qapi_WLAN_Join_Comp_Evt_t *
     if (qcom_wps_connect_in_progress()) {
         qcom_wps_assoc_event(dev, info->bssid,
                              connect_status == WIFI_STATUS_CONN_SUCCESS,
-                             dev_data->active_device);
+                             dev_data->active_device,
+                             info->reason_code);
         /* Skip normal connect path — credentials come via EAP-WSC (M1-M8). */
         return 0;
     }
+    /* The PSK reconnect that follows WPS runs with the WPS session already
+     * cancelled, so the check above misses it and its failures used to go
+     * nowhere. Hand the result back so that stage can retry. On success fall
+     * through: this is a normal connection and the stack should see it. */
+    if (qcom_wps_psk_reconnect_in_progress()) {
+        bool ok = (connect_status == WIFI_STATUS_CONN_SUCCESS);
+
+        qcom_wps_psk_reconnect_result(ok, info->reason_code);
+        if (!ok) {
+            return 0;
+        }
+    }
 #endif /* CONFIG_WIFI_QCOM_WPS */
 
+#ifdef CONFIG_WIFI_QCOM_P2P
+    qcom_p2p_join_done();
+#endif
     wifi_mgmt_raise_connect_result_event(iface, connect_status);
     if (bss->connected) {
+#ifdef CONFIG_WIFI_QCOM_WPS
+        /* The WPS PSK reconnect re-arms connect_pending (relaxed scan-time
+         * profile match) and the WPS session is already torn down by then,
+         * so this is the only place left to drop it. Leaving it set would
+         * keep later ordinary scans on the relaxed path. */
+        wlan_clear_wps_open_connect();
+#endif
 #if defined(CONFIG_WIFI_QCOM_AUTO_DHCPV4)
         /* Schedule DHCP start via work queue to avoid potential deadlock */
         g_dhcp_start_ctx.iface = iface;
@@ -495,6 +519,32 @@ static void station_disconnect_event(struct device *dev, qapi_WLAN_Join_Comp_Evt
     LOG_DBG("ssid = %s", dev_data->bss_status.ssid);
 
     bss->connected = false;
+
+    /* A WPS session re-enrolling after M2D is still the same group join:
+     * leave the P2P action TX block in place until it really ends. */
+    bool wps_reenroll = false;
+#ifdef CONFIG_WIFI_QCOM_WPS
+    wps_reenroll = qcom_wps_link_lost(private->reason_code);
+#endif
+#ifdef CONFIG_WIFI_QCOM_P2P
+    if (!wps_reenroll) {
+        qcom_p2p_join_done();
+    }
+#endif
+    (void)wps_reenroll;
+
+#ifdef CONFIG_WIFI_QCOM_WPS
+    /* A WPA2-PSK join reports success at assoc-response time, so a 4-way
+     * handshake failure during the post-WPS reconnect arrives here as a
+     * disconnect, not as a failed connect. Without this the attempt gets no
+     * retry and in_flight is left set for the next ordinary connect to trip
+     * over. The event below is still raised -- we never had a link to lose,
+     * so it is cosmetic, but suppressing it would change plain-STA behaviour. */
+    if (qcom_wps_psk_reconnect_in_progress()) {
+        qcom_wps_psk_reconnect_result(false, private->reason_code);
+    }
+#endif
+
     wifi_mgmt_raise_disconnect_result_event(dev_data->iface, WIFI_REASON_DISCONN_SUCCESS);
 
     if (dev_mode == DEV_MODE_STATION_E) {
@@ -783,6 +833,22 @@ static int qwifi_drv_disconnect(const struct device *dev)
     return 0;
 }
 
+static int qwifi_drv_set_connect_chans(const struct device *dev, struct qcom_wifi_set_connect_chans_params *params);
+static int qwifi_drv_get_connect_chans(const struct device *dev, struct qcom_wifi_set_connect_chans_params *params);
+static int qwifi_drv_set_connect_chan_once(const struct device *dev, struct qcom_wifi_set_connect_chans_params *params);
+
+/* A rejected connect request raises no firmware event, so nothing would restart
+ * the activity check and the device would stay busy (no BMPS sleep). */
+static void qwifi_drv_connect_abort(const struct device *dev)
+{
+#ifdef CONFIG_PM_DEVICE
+    pm_device_busy_clear(dev);
+    qapi_WLAN_Start_Check_Activity();
+#else
+    ARG_UNUSED(dev);
+#endif
+}
+
 static int qwifi_drv_connect(const struct device *dev, struct wifi_connect_req_params *params)
 {
     struct qwifi_drv_dev_data_t *dev_data = dev->data;
@@ -833,6 +899,7 @@ static int qwifi_drv_connect(const struct device *dev, struct wifi_connect_req_p
         /* wpa3_ent_mode is the sole AKM discriminator; mfp is intentionally ignored here —
          * Zephyr's default OPTIONAL must not silently upgrade WPA2-Enterprise to AKM5. */
         if (qcom_ent_setup_supplicant(dev, params)) {
+            qwifi_drv_connect_abort(dev);
             return -EINVAL;
         }
         if (params->wpa3_ent_mode == WIFI_WPA3_ENTERPRISE_ONLY) {
@@ -848,6 +915,7 @@ static int qwifi_drv_connect(const struct device *dev, struct wifi_connect_req_p
 #endif /* CONFIG_WIFI_QCOM_ENTERPRISE */
     default:
         LOG_ERR("Authentication method not supported");
+        qwifi_drv_connect_abort(dev);
         return -EIO;
     }
 
@@ -857,6 +925,7 @@ static int qwifi_drv_connect(const struct device *dev, struct wifi_connect_req_p
                                             &mode, sizeof(mode), false);
         if (ret) {
             LOG_ERR("set station mode fail");
+            qwifi_drv_connect_abort(dev);
             return -EINVAL;
         }
     }
@@ -876,12 +945,72 @@ static int qwifi_drv_connect(const struct device *dev, struct wifi_connect_req_p
 	}
     }
 
+    if (params->channel != WIFI_CHANNEL_ANY && params->band != WIFI_FREQ_BAND_UNKNOWN &&
+        !wifi_utils_validate_chan(params->band, params->channel)) {
+        LOG_ERR("channel %u does not belong to the requested band %d", params->channel, params->band);
+        qwifi_drv_connect_abort(dev);
+        return -EINVAL;
+    }
+
     if (params->channel != WIFI_CHANNEL_ANY) {
         uint32_t channel[2] = {0, 0};
         channel[0] = params->channel;
         channel[1] = params->band == WIFI_FREQ_BAND_6_GHZ;
         qapi_WLAN_Set_Param(deviceId, __QAPI_WLAN_PARAM_GROUP_WIRELESS, __QAPI_WLAN_PARAM_GROUP_WIRELESS_CHANNEL,
                             (void *)&channel, sizeof(channel), false);
+    }
+
+    /* [-b, --band] / [-c, --channel]: restrict this connect only. The list is
+     * intersected with the user's connect filter (qwifi set_connect_chans), which
+     * is read but never modified. The firmware drops channels not valid in the
+     * current regulatory domain. */
+    if (deviceId == QCOM_DEV_STA_ID) {
+        struct qcom_wifi_set_connect_chans_params once = {0};
+        uint8_t ch;
+
+        if (params->channel != WIFI_CHANNEL_ANY) {
+            once.chans[once.num_chans++] = params->channel;
+        } else if (params->band == WIFI_FREQ_BAND_2_4_GHZ) {
+            for (ch = 1; ch <= 14; ch++) {
+                once.chans[once.num_chans++] = ch;
+            }
+        } else if (params->band == WIFI_FREQ_BAND_5_GHZ) {
+            static const uint8_t chans_5g[] = {36,  40,  44,  48,  52,  56,  60,  64,  100, 104, 108, 112, 116, 120,
+                                               124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165, 169, 173, 177};
+            for (ch = 0; ch < ARRAY_SIZE(chans_5g); ch++) {
+                once.chans[once.num_chans++] = chans_5g[ch];
+            }
+        } else if (params->band != WIFI_FREQ_BAND_UNKNOWN) {
+            LOG_WRN("band %d not supported for connect, not restricting", params->band);
+        }
+
+        if (once.num_chans) {
+            struct qcom_wifi_set_connect_chans_params user = {0};
+            uint8_t n = 0;
+            int err = qwifi_drv_get_connect_chans(dev, &user);
+
+            if (!err && user.num_chans) {
+                for (ch = 0; ch < once.num_chans; ch++) {
+                    if (memchr(user.chans, once.chans[ch], user.num_chans)) {
+                        once.chans[n++] = once.chans[ch];
+                    }
+                }
+                if (!n) {
+                    LOG_ERR("-b/-c has no channel in the connect filter, see 'qwifi set_connect_chans get'");
+                    err = -EINVAL;
+                }
+                once.num_chans = n;
+            }
+            if (err) {
+                qwifi_drv_connect_abort(dev);
+                return err;
+            }
+        }
+        /* num_chans == 0 clears the previous connect's list */
+        if (qwifi_drv_set_connect_chan_once(dev, &once)) {
+            qwifi_drv_connect_abort(dev);
+            return -EIO;
+        }
     }
 
     if (e_wpa_ver && !is_eap) {
@@ -916,7 +1045,12 @@ static int qwifi_drv_connect(const struct device *dev, struct wifi_connect_req_p
         wlan_clear_privacy(deviceId);
     }
 
-    qapi_WLAN_Commit(deviceId);
+    qapi_Status_t ret = qapi_WLAN_Commit(deviceId);
+    if (ret != QAPI_OK) {
+        LOG_ERR("Failed to request connection (%d)", ret);
+        qwifi_drv_connect_abort(dev);
+        return (ret == QAPI_WLAN_ERR_EBUSY) ? -EBUSY : -EIO;
+    }
 
     return 0;
 }
@@ -996,22 +1130,32 @@ static int qwifi_drv_scan(const struct device *dev, struct wifi_scan_params *par
     qapi_Status_t ret = QAPI_OK;
     uint8_t deviceId = dev_data->active_device;
 
-#ifdef CONFIG_PM_DEVICE
-    pm_device_busy_set(dev);
-    qapi_WLAN_Stop_Check_Activity();
-#endif
-
     LOG_DBG("%s", __FUNCTION__);
     if (params->scan_type != WIFI_SCAN_TYPE_ACTIVE) {
 	LOG_WRN("Currently only supports active scanning...");
         return -EINVAL;
     }
 
-    if (params->bands > 0) {
-	LOG_WRN("Currently not supports [-b, --bands] option, scanning\
-			different bands separately is not supported. It\
-			supports scanning all 2.4 G and 5G bands at once.");
-	return -EINVAL;
+    /* params->bands is a bitmap of BIT(enum wifi_frequency_bands). The firmware
+     * can scan 2.4 GHz only, 5 GHz only, or both at once (6 GHz not supported). */
+    if (params->bands) {
+        bool b2g = params->bands & BIT(WIFI_FREQ_BAND_2_4_GHZ);
+        bool b5g = params->bands & BIT(WIFI_FREQ_BAND_5_GHZ);
+
+        if (params->bands & ~(BIT(WIFI_FREQ_BAND_2_4_GHZ) | BIT(WIFI_FREQ_BAND_5_GHZ))) {
+            LOG_WRN("[-b, --bands]: only 2.4 GHz and 5 GHz bands are supported");
+            return -EINVAL;
+        }
+        if (b2g && !b5g) {
+            scan_param.scan_Type = QAPI_WLAN_SCAN_TYPE_2G_ONLY;
+        } else if (b5g && !b2g) {
+#ifndef SUPPORT_5GHZ
+            LOG_WRN("5G scan requested but this build has no 5G support");
+            return -ENOTSUP;
+#else
+            scan_param.scan_Type = QAPI_WLAN_SCAN_TYPE_5G_ONLY;
+#endif
+        }
     }
 
     if (params->dwell_time_active > 0) {
@@ -1029,34 +1173,26 @@ static int qwifi_drv_scan(const struct device *dev, struct wifi_scan_params *par
         return -EINVAL;
     }
 
-    /* Translate Zephyr band_chan to QCC730 qapi channel_List instead of
-     * rejecting it.  This enables targeted single-channel scans (e.g.
-     * CH6 only during WiFiPAF commissioning) which complete in ~100 ms
-     * instead of the default full-band scan (~10-15 s).  The struct
-     * channel_List[1] holds exactly one entry; multi-channel callers
-     * would need a larger allocation, but the commissioning path only
-     * ever passes one channel hint (AP channel == NAN channel). */
+    /* [-c, --chans]: up to WIFI_MGMT_SCAN_CHAN_MAX_MANUAL channels, 2.4G/5G only.
+     * Also used for targeted single-channel scans (e.g. CH6 only during
+     * WiFiPAF commissioning), which complete in ~100 ms instead of the
+     * default full-band scan (~10-15 s). */
     for (uint8_t i = 0; i < WIFI_MGMT_SCAN_CHAN_MAX_MANUAL; i++) {
-	    if (params->band_chan[i].channel != 0) {
-		    scan_param.num_Channels  = 1;
-		    scan_param.channel_List[0] = params->band_chan[i].channel;
-		    LOG_INF("Targeted scan: ch=%u (band=%u)", scan_param.channel_List[0],
-			    params->band_chan[i].band);
-		    /* Warn (don't fail) if the caller passed more than one
-		     * channel hint -- only the first is honored above. */
-		    for (uint8_t j = i + 1; j < WIFI_MGMT_SCAN_CHAN_MAX_MANUAL; j++) {
-			    if (params->band_chan[j].channel != 0) {
-				    LOG_WRN("Targeted scan: multi-channel hint not "
-					    "supported, ignoring ch=%u (band=%u) and "
-					    "beyond; only first hint ch=%u is honored",
-					    params->band_chan[j].channel,
-					    params->band_chan[j].band,
-					    scan_param.channel_List[0]);
-				    break;
-			    }
-		    }
-		    break;
+	    const struct wifi_band_channel *bc = &params->band_chan[i];
+
+	    if (bc->channel == 0) {
+		continue;
 	    }
+	    if (scan_param.num_Channels >= ARRAY_SIZE(scan_param.channel_List)) {
+		LOG_WRN("Too many channels in [-c, --chans]");
+		return -EINVAL;
+	    }
+	    if ((bc->band != WIFI_FREQ_BAND_2_4_GHZ && bc->band != WIFI_FREQ_BAND_5_GHZ) ||
+		(params->bands != 0 && !(params->bands & BIT(bc->band)))) {
+		LOG_WRN("[-c, --chans] band %u not supported or not in [-b, --bands]", bc->band);
+		return -EINVAL;
+	    }
+	    scan_param.channel_List[scan_param.num_Channels++] = bc->channel;
     }
 
     dev_data->scan_cb = cb;
@@ -1075,13 +1211,30 @@ static int qwifi_drv_scan(const struct device *dev, struct wifi_scan_params *par
     }
 #endif
 
-    if (scan_param.ssid_Length || scan_param.num_Channels > 0) {
+    /* Only mark the device busy once the request has passed validation: a rejected
+     * request raises no firmware event, so nothing would restart the activity check
+     * and the device would stay busy (no BMPS sleep). */
+#ifdef CONFIG_PM_DEVICE
+    pm_device_busy_set(dev);
+    qapi_WLAN_Stop_Check_Activity();
+#endif
+
+    if (scan_param.ssid_Length || scan_param.num_Channels > 0 ||
+            scan_param.scan_Type != QAPI_WLAN_SCAN_TYPE_ALL_BANDS) {
+        /* scan_param must still be passed when only a band restriction
+         * (-b/--bands) or a channel list (-c/--chans) was requested, even
+         * without an SSID filter, or wlan_set_scan_param() sees a NULL
+         * scan_Params and falls back to scanning every channel. */
         ret = qapi_WLAN_Start_Scan(deviceId, &scan_param);
     } else {
         ret = qapi_WLAN_Start_Scan(deviceId, NULL);
     }
 
     if (ret != QAPI_OK) {
+#ifdef CONFIG_PM_DEVICE
+        /* No scan started, so no end event will restart the activity check */
+        qapi_WLAN_Start_Check_Activity();
+#endif
         return -EAGAIN;
     }
     return 0;
@@ -1672,6 +1825,91 @@ static int qwifi_drv_set_phy_mode(const struct device *dev, struct qcom_wifi_set
 }
 
 /**
+ * @brief Set the STA connect channel filter.
+ *
+ * Always targets the STA device, independent of the active device id.
+ *
+ * @param dev Pointer to the driver device instance.
+ * @param params Channel filter; num_chans == 0 clears it.
+ *
+ * @return 0 on success; negative error code on failure.
+ */
+static int qwifi_drv_set_connect_chans(const struct device *dev, struct qcom_wifi_set_connect_chans_params *params)
+{
+    qapi_WLAN_Connect_Chan_Filter_t filter = {0};
+
+    ARG_UNUSED(dev);
+    if (params->num_chans > ARRAY_SIZE(filter.channel)) {
+        return -EINVAL;
+    }
+    filter.num_Channels = params->num_chans;
+    memcpy(filter.channel, params->chans, params->num_chans);
+
+    qapi_Status_t ret = qapi_WLAN_Set_Param(QCOM_DEV_STA_ID, __QAPI_WLAN_PARAM_GROUP_WIRELESS,
+                                            __QAPI_WLAN_PARAM_GROUP_WIRELESS_CONNECT_CHAN_FILTER, &filter,
+                                            sizeof(filter), false);
+    if (ret != QAPI_OK) {
+        LOG_ERR("Failed to set connect channel filter (%u chans): %d", params->num_chans, ret);
+        return -EIO;
+    }
+    return 0;
+}
+
+/**
+ * @brief Set the channel list of the next connect only (-b/-c); the connect filter is untouched.
+ *
+ * @param dev Pointer to the driver device instance.
+ * @param params Channel list; num_chans == 0 clears it.
+ *
+ * @return 0 on success; negative error code on failure.
+ */
+static int qwifi_drv_set_connect_chan_once(const struct device *dev, struct qcom_wifi_set_connect_chans_params *params)
+{
+    qapi_WLAN_Connect_Chan_Filter_t once = {0};
+
+    ARG_UNUSED(dev);
+    if (params->num_chans > ARRAY_SIZE(once.channel)) {
+        return -EINVAL;
+    }
+    once.num_Channels = params->num_chans;
+    memcpy(once.channel, params->chans, params->num_chans);
+
+    qapi_Status_t ret = qapi_WLAN_Set_Param(QCOM_DEV_STA_ID, __QAPI_WLAN_PARAM_GROUP_WIRELESS,
+                                            __QAPI_WLAN_PARAM_GROUP_WIRELESS_CONNECT_CHAN_ONCE, &once, sizeof(once),
+                                            false);
+    if (ret != QAPI_OK) {
+        LOG_ERR("Failed to set per-connect channel list (%u chans): %d", params->num_chans, ret);
+        return -EIO;
+    }
+    return 0;
+}
+
+/**
+ * @brief Get the STA connect channel filter.
+ *
+ * @param dev Pointer to the driver device instance.
+ * @param params Output; num_chans == 0 means no restriction.
+ *
+ * @return 0 on success; negative error code on failure.
+ */
+static int qwifi_drv_get_connect_chans(const struct device *dev, struct qcom_wifi_set_connect_chans_params *params)
+{
+    qapi_WLAN_Connect_Chan_Filter_t filter = {0};
+    uint32_t length = sizeof(filter);
+
+    ARG_UNUSED(dev);
+    qapi_Status_t ret = qapi_WLAN_Get_Param(QCOM_DEV_STA_ID, __QAPI_WLAN_PARAM_GROUP_WIRELESS,
+                                            __QAPI_WLAN_PARAM_GROUP_WIRELESS_CONNECT_CHAN_FILTER, &filter, &length);
+    if (ret != QAPI_OK || filter.num_Channels > ARRAY_SIZE(params->chans)) {
+        LOG_ERR("Failed to get connect channel filter: %d", ret);
+        return -EIO;
+    }
+    params->num_chans = filter.num_Channels;
+    memcpy(params->chans, filter.channel, filter.num_Channels);
+    return 0;
+}
+
+/**
  * @brief Get PHY mode on the active WLAN device.
  *
  * Retrieves PHY mode via qapi_WLAN_Get_Param for the currently active interface.
@@ -1930,8 +2168,9 @@ static int qwifi_drv_set_sap_csa(const struct device *dev, struct qcom_wifi_csa_
     struct qwifi_drv_dev_data_t *dev_data = dev->data;
     uint8_t dev_id = dev_data->active_device;
 
-    /* not support 6G, default is false */
-    qapi_Status_t ret = qapi_WLAN_Sap_Csa(dev_id, params->switch_mode, params->new_channel, false, params->switch_count);
+    /* 6G is only accepted by FW when SAP ECSA is enabled */
+    qapi_Status_t ret = qapi_WLAN_Sap_Csa(dev_id, params->switch_mode, params->new_channel,
+                                          params->is_6g ? 1 : 0, params->switch_count);
     if (ret != QAPI_OK) {
         LOG_ERR("Failed to CSA, ret %d, switch mode %d, switch channel number %d, channel switch count %d",
                 ret, params->switch_mode, params->new_channel, params->switch_count);
@@ -1939,6 +2178,21 @@ static int qwifi_drv_set_sap_csa(const struct device *dev, struct qcom_wifi_csa_
     }
 
     return ret;
+}
+
+static int qwifi_drv_set_sap_ecsa_enable(const struct device *dev,
+                                         struct qcom_wifi_sap_ecsa_enable_params *params)
+{
+    ARG_UNUSED(dev);
+
+    /* FW only accepts this while SAP is not started; reject is logged by FW only */
+    qapi_Status_t ret = qapi_WLAN_Sap_Set_Ecsa_Enable(params->enable ? 1 : 0);
+    if (ret != QAPI_OK) {
+        LOG_ERR("Failed to set SAP ECSA enable %d, ret %d", params->enable, ret);
+        return -EIO;
+    }
+
+    return 0;
 }
 
 /**
@@ -2896,10 +3150,14 @@ static int qwifi_ps_drv_set_rx_filter_in_bmps(const struct device *dev, struct q
     int err = 0;
     uint8_t enable = param->enable;
 
-    qapi_bmps_rx_filter_enable(enable);
+    qapi_Status_t status = qapi_bmps_rx_filter_enable(enable);
+    if (status != QAPI_OK)
+        return -EIO;
 
-    if (enable) {
-        qapi_bmps_bcmc_rx_filter_cb_register(param->bmps_rx_filter_cb, NULL);
+    if (enable && param->bmps_rx_filter_cb) {
+        status = qapi_bmps_bcmc_rx_filter_cb_register(param->bmps_rx_filter_cb, NULL);
+        if (status != QAPI_OK)
+            return -EIO;
     }
 
     return err;
@@ -2912,16 +3170,14 @@ static int qwifi_ps_drv_set_bmps_enable(const struct device *dev, struct qcom_wi
     qapi_Status_t ret = qapi_bmps_cfg(param->enable, 0);
     if (ret) {
         LOG_ERR("fail to enable bmps. ret %d.", ret);
-        err = -EINVAL;
+        return (ret == QAPI_WLAN_ERR_EBUSY) ? -EBUSY : -EIO;
     }
 
 #if defined(CONFIG_WIFI_NM_WPA_SUPPLICANT) && !defined(CONFIG_WIFI_NM_WPA_SUPPLICANT_MINIMAL)
     /*
      * Pause/resume wpa_supplicant's wpas_periodic() 10s eloop timeout for
      * the duration of BMPS -- see wpas_bmps_pause_periodic() in
-     * wpa_supplicant.c.  Do this regardless of qapi_bmps_cfg()'s result so
-     * a failed disable-BMPS call cannot leave the periodic timer paused
-     * forever.
+     * wpa_supplicant.c. Only change it after the WLAN task accepts the command.
      *
      * Gated out of MINIMAL supplicant builds: zephyr_wifi_bmps_enter/exit()
      * live in supp_main.c, which the hostap CMakeLists only compiles in the
@@ -3217,17 +3473,18 @@ static int qwifi_drv_wnm_sleep(const struct device *dev,
 		    pm_policy_state_lock_is_active(PM_STATE_SUSPEND_TO_RAM, PM_ALL_SUBSTATES))
 			pm_policy_state_lock_put(PM_STATE_SUSPEND_TO_RAM, PM_ALL_SUBSTATES);
 #endif
-		return (rc == QAPI_OK) ? 0 : -EIO;
+		return (rc == QAPI_OK) ? 0 : (rc == QAPI_WLAN_ERR_EBUSY ? -EBUSY : -EIO);
 	} else {
 		qapi_Status_t rc = qapi_WLAN_Wnm_Sleep(1, 0);
 #ifdef CONFIG_PM
 		/* Re-lock S2RAM so Zephyr PM does not re-enter suspend immediately
 		 * after WNM sleep exit.  The lock is released again on the next
 		 * WNM sleep enter (mirrors the put above). */
-		if (!pm_policy_state_lock_is_active(PM_STATE_SUSPEND_TO_RAM, PM_ALL_SUBSTATES))
+		if (rc == QAPI_OK &&
+		    !pm_policy_state_lock_is_active(PM_STATE_SUSPEND_TO_RAM, PM_ALL_SUBSTATES))
 			pm_policy_state_lock_get(PM_STATE_SUSPEND_TO_RAM, PM_ALL_SUBSTATES);
 #endif
-		return (rc == QAPI_OK) ? 0 : -EIO;
+		return (rc == QAPI_OK) ? 0 : (rc == QAPI_WLAN_ERR_EBUSY ? -EBUSY : -EIO);
 	}
 }
 
@@ -3271,7 +3528,7 @@ static int qwifi_drv_wnm_set_enable(const struct device *dev, uint32_t enable)
 {
 	qapi_Status_t rc = qapi_WLAN_Wnm_Set_Enable((uint8_t)enable);
 
-	return (rc == QAPI_OK) ? 0 : -EIO;
+	return (rc == QAPI_OK) ? 0 : (rc == QAPI_WLAN_ERR_EBUSY ? -EBUSY : -EIO);
 }
 
 static int qwifi_drv_wnm_set_bss_max_idle(const struct device *dev, uint32_t m_seconds)
@@ -3368,6 +3625,7 @@ static int qwifi_drv_dev_init(const struct device *dev)
         .set_amsdu_rx       = qwifi_drv_set_amsdu_rx,
         .set_rate           = qwifi_drv_set_rate,
         .set_sap_csa        = qwifi_drv_set_sap_csa,
+        .set_sap_ecsa_enable = qwifi_drv_set_sap_ecsa_enable,
 
         .get_rts_cts        = qwifi_drv_get_rts_cts,
         .get_rts_rate       = qwifi_drv_get_rts_rate,
@@ -3386,6 +3644,8 @@ static int qwifi_drv_dev_init(const struct device *dev)
         .get_bmiss_threshold      = qwifi_drv_get_bmiss_threshold,
         .set_op_mode = qwifi_drv_set_op_mode,
         .set_device_id = qwifi_drv_set_active_deviceid,
+        .set_connect_chans = qwifi_drv_set_connect_chans,
+        .get_connect_chans = qwifi_drv_get_connect_chans,
         .set_bmps_enable = qwifi_ps_drv_set_bmps_enable,
         .set_ignore_bc_mc_in_bmps = qwifi_ps_drv_ignore_bc_mc_in_bmps,
         .set_power_optimization_enable_in_bmps = qwifi_ps_drv_set_power_optimization_enable_in_bmps,

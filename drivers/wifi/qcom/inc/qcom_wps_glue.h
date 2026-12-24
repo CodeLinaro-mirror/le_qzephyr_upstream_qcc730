@@ -143,9 +143,13 @@ void qcom_wps_deinit(const struct device *dev);
  * @bssid    AP BSSID (6 bytes)
  * @success  true if firmware reported successful assoc
  * @device_id QAPI device ID
+ * @reason_code WMI_DISCONNECT_REASON from the firmware event. Used on
+ *           failure to tell "GO not up yet" (retry) from "peer refused or
+ *           closed the link" (give up).
  */
 void qcom_wps_assoc_event(const struct device *dev, const uint8_t *bssid,
-                           bool success, uint8_t device_id);
+                           bool success, uint8_t device_id,
+                           uint8_t reason_code);
 
 /**
  * qwifi_wps_sync_connect_params - Sync cfg_connect with WPS credentials.
@@ -228,6 +232,39 @@ struct wps_credential;
 int qcom_wps_connect_ap(uint8_t device_id, const uint8_t *bssid,
                         const uint8_t *ssid, uint8_t ssid_len,
                         uint16_t channel, struct wps_credential *cred);
+
+/**
+ * qcom_wps_psk_reconnect_in_progress - Is a post-WPS PSK join awaiting its result?
+ *
+ * True between issuing the PSK reconnect and its connect result. The WPS
+ * session is already cancelled by then, so qcom_wps_connect_in_progress()
+ * reads false and the driver would otherwise route the result to the normal
+ * connect path with no retry.
+ */
+bool qcom_wps_psk_reconnect_in_progress(void);
+
+/**
+ * qcom_wps_psk_reconnect_result - Feed the PSK join result back to the glue.
+ *
+ * Retries the join a few times when the GO does not answer; the peer is still
+ * re-arming its AP right after handing out credentials.
+ *
+ * @success      Whether the connection came up
+ * @reason_code  Firmware reason code when it did not
+ */
+void qcom_wps_psk_reconnect_result(bool success, uint8_t reason_code);
+
+/**
+ * qcom_wps_link_lost - Tell the glue the WPS association went down.
+ *
+ * When the registrar answered M2D (not ready, e.g. a P2P GO still waiting
+ * for its user to accept the join), schedules a fresh association within
+ * the PBC walk time instead of letting the session idle out.
+ *
+ * @reason_code  Firmware disconnect reason
+ * @return       true when a re-enrollment was scheduled
+ */
+bool qcom_wps_link_lost(uint8_t reason_code);
 
 #ifdef __cplusplus
 }

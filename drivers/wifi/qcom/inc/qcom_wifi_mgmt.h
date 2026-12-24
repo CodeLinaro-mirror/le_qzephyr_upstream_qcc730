@@ -114,6 +114,12 @@ enum qcom_net_request_wifi_cmd {
 	NET_REQUEST_WIFI_CMD_QCOM_NAN_CANCEL_PUBLISH,
 	/** NAN USD Transmit (follow-up) */
 	NET_REQUEST_WIFI_CMD_QCOM_NAN_TRANSMIT,
+	/** Set STA connect channel filter */
+	NET_REQUEST_WIFI_CMD_QCOM_SET_CONNECT_CHANS,
+	/** Get STA connect channel filter */
+	NET_REQUEST_WIFI_CMD_QCOM_GET_CONNECT_CHANS,
+	/** Enable/disable SAP ECSA (only accepted while SAP is not started) */
+	NET_REQUEST_WIFI_CMD_QCOM_SET_SAP_ECSA_ENABLE,
 	NET_REQUEST_WIFI_CMD_QCOM_MAX,
 };
 
@@ -274,6 +280,21 @@ NET_MGMT_DEFINE_REQUEST_HANDLER(NET_REQUEST_WIFI_QCOM_SET_OPERATION_MODE);
 	(NET_WIFI_BASE | NET_REQUEST_WIFI_CMD_QCOM_SET_DEVICE_ID)
 NET_MGMT_DEFINE_REQUEST_HANDLER(NET_REQUEST_WIFI_QCOM_SET_DEVICE_ID);
 
+/** Set STA connect channel filter */
+#define NET_REQUEST_WIFI_QCOM_SET_CONNECT_CHANS					\
+	(NET_WIFI_BASE | NET_REQUEST_WIFI_CMD_QCOM_SET_CONNECT_CHANS)
+NET_MGMT_DEFINE_REQUEST_HANDLER(NET_REQUEST_WIFI_QCOM_SET_CONNECT_CHANS);
+
+/** Get STA connect channel filter */
+#define NET_REQUEST_WIFI_QCOM_GET_CONNECT_CHANS					\
+	(NET_WIFI_BASE | NET_REQUEST_WIFI_CMD_QCOM_GET_CONNECT_CHANS)
+NET_MGMT_DEFINE_REQUEST_HANDLER(NET_REQUEST_WIFI_QCOM_GET_CONNECT_CHANS);
+
+/** Enable/disable SAP ECSA */
+#define NET_REQUEST_WIFI_QCOM_SET_SAP_ECSA_ENABLE					\
+	(NET_WIFI_BASE | NET_REQUEST_WIFI_CMD_QCOM_SET_SAP_ECSA_ENABLE)
+NET_MGMT_DEFINE_REQUEST_HANDLER(NET_REQUEST_WIFI_QCOM_SET_SAP_ECSA_ENABLE);
+
 /** Eable BMPS */
 #define NET_REQUEST_WIFI_PM_QCOM_SET_BMPS_ENABLE					\
 	(NET_WIFI_BASE | NET_REQUEST_WIFI_PM_CMD_QCOM_SET_BMPS_ENABLE)
@@ -426,7 +447,7 @@ struct qcom_wifi_get_slot_time_params {
 
 /** Set RTS/CTS enable parameters */
 struct qcom_wifi_set_rts_cts_params {
-	/** RTS/CTS control flag: 1 enable, 0 disable */
+	/** RTS/CTS control: WIFI_RTS_CTS_ON / _OFF / _AUTO (libwifi/wmi.h) */
 	uint32_t enable;
 };
 
@@ -486,6 +507,22 @@ struct qcom_wifi_get_bmiss_threshold_params {
 struct qcom_wifi_set_phy_mode_params {
 	/** PHY mode value (qapi_WLAN_Phy_Mode_e) */
 	uint32_t phy_mode;
+};
+
+/** Max channels in a connect channel filter */
+#define QCOM_WIFI_CONNECT_CHANS_MAX 44
+
+/**
+ * Set STA connect channel filter parameters.
+ *
+ * Restricts the channels used by subsequent STA connects until replaced or
+ * cleared (num_chans == 0). Channels are channel numbers (1-14, 36-177).
+ */
+struct qcom_wifi_set_connect_chans_params {
+	/** Number of valid entries in chans[]; 0 clears the filter */
+	uint8_t num_chans;
+	/** Channel numbers */
+	uint8_t chans[QCOM_WIFI_CONNECT_CHANS_MAX];
 };
 
 /** Get PHY mode parameters */
@@ -568,6 +605,14 @@ struct qcom_wifi_csa_params {
 	uint8_t switch_count;
 	/** New Channel Number */
 	uint16_t new_channel;
+	/** New channel is a 6G channel (only accepted by FW when SAP ECSA is enabled) */
+	uint8_t is_6g;
+};
+
+/** SAP ECSA enable */
+struct qcom_wifi_sap_ecsa_enable_params {
+	/** 0: disable, 1: enable */
+	uint8_t enable;
 };
 /**
  * @brief Set Operation Mode parameters
@@ -1212,6 +1257,18 @@ struct qcom_wifi_mgmt_ops {
 	 * @return 0 if ok, < 0 if error.
 	 */
 	int (*set_sap_csa)(const struct device *dev, struct qcom_wifi_csa_params *params);
+	/**
+	 * @brief Enable/disable SAP ECSA.
+	 *
+	 * Calls qapi_WLAN_Sap_Set_Ecsa_Enable. FW only accepts it while SAP
+	 * is not started; a reject is only reported by FW error log.
+	 *
+	 * @param dev Pointer to the driver device instance.
+	 * @param params Enable parameters.
+	 * @return 0 if queued, < 0 if error.
+	 */
+	int (*set_sap_ecsa_enable)(const struct device *dev,
+		    struct qcom_wifi_sap_ecsa_enable_params *params);
 	/** Set Operation Mode for Wi-Fi networks
 	 *
 	 * @param dev Pointer to the device structure for the driver instance.
@@ -1224,6 +1281,21 @@ struct qcom_wifi_mgmt_ops {
 
 	int (*set_device_id)(const struct device *dev,
 		    uint16_t *device_id);
+
+	/** Set the STA connect channel filter.
+	 *
+	 * Configures the filter via qapi_WLAN_Set_Param using
+	 * __QAPI_WLAN_PARAM_GROUP_WIRELESS_CONNECT_CHAN_FILTER on the STA device.
+	 *
+	 * @param dev Pointer to the driver device instance.
+	 * @param params Channel filter; num_chans == 0 clears it.
+	 *
+	 * @return 0 if ok, < 0 if error.
+	 */
+	int (*set_connect_chans)(const struct device *dev,
+		    struct qcom_wifi_set_connect_chans_params *params);
+	int (*get_connect_chans)(const struct device *dev,
+		    struct qcom_wifi_set_connect_chans_params *params);
 
 	/** Enable BMPS mode.
 	 *

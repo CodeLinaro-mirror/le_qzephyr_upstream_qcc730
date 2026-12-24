@@ -439,6 +439,42 @@ static int wifi_set_phy_mode(uint64_t mgmt_request, struct net_if *iface,
 }
 NET_MGMT_REGISTER_REQUEST_HANDLER(NET_REQUEST_WIFI_QCOM_SET_PHY_MODE, wifi_set_phy_mode);
 
+static int wifi_set_connect_chans(uint64_t mgmt_request, struct net_if *iface,
+				  void *data, size_t len)
+{
+	const struct device *dev = net_if_get_device(iface);
+	const struct qcom_wifi_mgmt_ops *api = get_qcom_wifi_api(iface);
+	struct qcom_wifi_set_connect_chans_params *params = data;
+
+	if (api == NULL || api->set_connect_chans == NULL) {
+		return -ENOTSUP;
+	}
+	if (!data || len != sizeof(*params) || params->num_chans > QCOM_WIFI_CONNECT_CHANS_MAX) {
+		return -EINVAL;
+	}
+
+	return api->set_connect_chans(dev, params);
+}
+NET_MGMT_REGISTER_REQUEST_HANDLER(NET_REQUEST_WIFI_QCOM_SET_CONNECT_CHANS, wifi_set_connect_chans);
+
+static int wifi_get_connect_chans(uint64_t mgmt_request, struct net_if *iface,
+				  void *data, size_t len)
+{
+	const struct device *dev = net_if_get_device(iface);
+	const struct qcom_wifi_mgmt_ops *api = get_qcom_wifi_api(iface);
+	struct qcom_wifi_set_connect_chans_params *params = data;
+
+	if (api == NULL || api->get_connect_chans == NULL) {
+		return -ENOTSUP;
+	}
+	if (!data || len != sizeof(*params)) {
+		return -EINVAL;
+	}
+
+	return api->get_connect_chans(dev, params);
+}
+NET_MGMT_REGISTER_REQUEST_HANDLER(NET_REQUEST_WIFI_QCOM_GET_CONNECT_CHANS, wifi_get_connect_chans);
+
 static int wifi_get_phy_mode(uint64_t mgmt_request, struct net_if *iface,
 			     void *data, size_t len)
 {
@@ -627,6 +663,25 @@ static int wifi_set_sap_csa(uint64_t mgmt_request, struct net_if *iface,
 	return api->set_sap_csa(dev, params);
 }
 NET_MGMT_REGISTER_REQUEST_HANDLER(NET_REQUEST_WIFI_QCOM_SET_SAP_CSA, wifi_set_sap_csa);
+
+static int wifi_set_sap_ecsa_enable(uint64_t mgmt_request, struct net_if *iface,
+				    void *data, size_t len)
+{
+	const struct device *dev = net_if_get_device(iface);
+	const struct qcom_wifi_mgmt_ops *api = get_qcom_wifi_api(iface);
+	struct qcom_wifi_sap_ecsa_enable_params *params = data;
+
+	if (api == NULL || api->set_sap_ecsa_enable == NULL) {
+		return -ENOTSUP;
+	}
+	/* No admin-up check: the setting is only accepted while SAP is not started */
+	if (!data || len != sizeof(*params)) {
+		return -EINVAL;
+	}
+
+	return api->set_sap_ecsa_enable(dev, params);
+}
+NET_MGMT_REGISTER_REQUEST_HANDLER(NET_REQUEST_WIFI_QCOM_SET_SAP_ECSA_ENABLE, wifi_set_sap_ecsa_enable);
 static int wifi_set_operation_mode(uint64_t mgmt_request, struct net_if *iface,
 				  void *data, size_t len)
 {

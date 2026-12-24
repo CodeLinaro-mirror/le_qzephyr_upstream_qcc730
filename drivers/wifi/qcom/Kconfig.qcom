@@ -154,6 +154,27 @@ config WIFI_QCOM_P2P
 	  formation, provisioning and service discovery are not implemented
 	  in this minimal flavor.
 
+config WIFI_QCOM_P2P_2G_ONLY
+	bool "Advertise only 2.4 GHz channels during P2P group formation"
+	depends on WIFI_QCOM_P2P
+	default n
+	help
+	  Omit operating class 115 (5 GHz UNII-1: 36/40/44/48) from the channel
+	  list sent to the peer during GO Negotiation, leaving only class 81
+	  (2.4 GHz). A compliant GO intersects both lists, so this forces the
+	  group onto 2.4 GHz.
+
+	  Was briefly needed as a workaround while joining a 5 GHz GO always
+	  failed at the Authentication step. That turned out not to be a 5 GHz
+	  problem at all: nt_hal_scan_end() restored a hardcoded channel index
+	  of 0 into RXP_SW_BD_REG after every scan, so the post-scan auth
+	  exchange only worked when the group landed on the one channel whose
+	  index is 0 (2.4 GHz ch1). Fixed in discovery.c / chop_sched.c by
+	  backing up the real index.
+
+	  Keep this available as a fallback for bringing up a group on 2.4 GHz
+	  only, or to isolate band-specific behaviour.
+
 config WIFI_QCOM_AUTO_DHCPV4
 	bool "Automatically starts DHCP4 negotiation"
 	depends on WIFI_QCOM
