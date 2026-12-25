@@ -1,0 +1,64 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: Apache-2.0;
+manifest:
+  remotes:
+    - name: upstream
+      url-base: https://git.codelinaro.org/clo/le/qzephyr/upstream
+    - name: qoss
+      url-base: https://git.codelinaro.org/clo/le/qzephyr/qoss
+    - name: 3rdparty
+      url-base: https://git.codelinaro.org/clo/le/qzephyr/3rdparty
+    - name: oss
+      url-base: https://git.codelinaro.org/clo/le/qccsdk/oss
+    - name: root
+      url-base: https://git.codelinaro.org/clo/le
+    - name: zephyrproject-rtos
+      url-base: https://git.codelinaro.org/clo/le/qzephyr/zephyrproject-rtos
+  defaults:
+    remote: zephyrproject-rtos
+    revision: IOT.ZE.1.0.r1-03100-QCC730.0
+  projects:
+    - name: zephyr
+      remote: zephyrproject-rtos
+      import:
+        # By using name-allowlist we can clone only the modules that are
+        # strictly needed by the application.
+        name-allowlist:
+          - zcbor      # for c++ programming
+    - name: mbedtls
+      remote: zephyrproject-rtos
+      path: modules/crypto/mbedtls
+    - name: hostap
+      remote: zephyrproject-rtos
+      path: modules/lib/hostap
+    - name: littlefs
+      remote: zephyrproject-rtos
+      path: modules/fs/littlefs
+    - name: segger
+      remote: zephyrproject-rtos
+      path: modules/debug/segger
+    - name: qapp
+      remote: qoss
+    - name: qhal
+      remote: upstream
+      path: modules/hal/qcom
+    - name: cmsis_6
+      remote: zephyrproject-rtos
+      path: modules/hal/cmsis_6
+    - name: cAT
+      remote: 3rdparty
+      path: modules/lib/cAT
+    - name: qtcapy
+      remote: oss
+      path: modules/lib/qtcapy
+    - name: qrcp
+      remote: root
+      path: qrcp
+    - name: nanopb
+      remote: zephyrproject-rtos
+      path: modules/lib/nanopb
+    - name: matter
+      remote: oss
+      path: connectedhomeip
+  self:
+    west-commands: zephyr/scripts/west-commands.yml
