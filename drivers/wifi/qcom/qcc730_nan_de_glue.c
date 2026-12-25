@@ -803,7 +803,6 @@ static void nan_rx_sdf_handle(struct qcom_he_msg *m)
 void qcc730_nan_glue_rx_sdf_evt(void *data)
 {
 	WMI_NAN_RX_SDF_EVT *evt = (WMI_NAN_RX_SDF_EVT *)data;
-	LOG_INF("NAN: [B] ZEP-RX-EVT len=%u de=%p", evt->buf_len, (void *)g_nan_de);
 
 	if (!g_nan_de || evt->buf_len == 0)
 		return;
